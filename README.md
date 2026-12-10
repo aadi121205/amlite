@@ -57,7 +57,7 @@ modules). Prebuilt `.deb` files are attached to the
 [GitHub releases](https://github.com/aadi121205/amlite/releases):
 
 ```sh
-sudo apt install ./amlite_0.1.0~beta.1_amd64.deb
+sudo apt install ./amlite_0.1.0.beta.1_amd64.deb
 ```
 
 ### Portable binary
