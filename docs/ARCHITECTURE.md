@@ -26,13 +26,18 @@ secure context on `https://amlite.app/` base URL OK.
 ## Paths
 
 - Config: `~/.config/amlite/config.toml` (shared by Rust + engine)
-- Data:   `~/.local/share/amlite/` (`engine-profile/` = QtWebEngine persistent profile,
-  `history.json` = play history for recommender, `lastfm-session` = session key)
+- Data:   `~/.local/share/amlite/` (all private, 0600 where it holds secrets):
+  `engine-profile/` = QtWebEngine persistent profile (cookies, localStorage),
+  `session.json` = backup of MusicKit's `music.*` localStorage entries (signed-in session),
+  `webtoken` = cached web-player developer token, `devtoken` = token signed from a `.p8` key,
+  `history.json` = play history for the recommender, `lastfm-session` = Last.fm session key
+- Cache:  `~/.cache/amlite/` (`art/` artwork, `engine-cache/` HTTP cache, 32 MiB)
 
 ## config.toml
 
 ```toml
 [apple]
+allow_web_token = true        # no token below? sign-in fetches the music.apple.com web player's
 developer_token = ""          # option A: paste a MusicKit developer token (JWT)
 team_id = ""                  # option B: sign our own token from an Apple Developer key
 key_id = ""
@@ -47,6 +52,9 @@ widevine_path = ""            # empty = auto-detect (Chrome, Cider, chromium)
 [playback]
 autoplay = "mix"              # "off" | "apple" | "mix"
 quality = "high"              # "high" (256 kbps AAC) | "standard" (64 kbps AAC); unknown = high
+
+[ui]
+low_memory = true             # GTK cairo renderer: ~50–100 MB less RAM, a bit more CPU
 
 [discord]
 enabled = false
@@ -67,7 +75,8 @@ exactly one response line `{"id":N,"ok":true,"data":...}` or `{"id":N,"ok":false
 | cmd | fields | data in response |
 |---|---|---|
 | `api` | `path` (may contain `{{storefrontId}}`), `params` (object, optional) | raw JSON body from Apple API |
-| `authorize` | – | `{"authorized":bool}` (shows login window if needed) |
+| `authorize` | – | `{"authorized":bool}` (shows Apple's sign-in window if needed) |
+| `fetchToken` | – (signed-out mode only) | `{"restart":true}` after caching the web-player token; the app restarts the engine |
 | `unauthorize` | – | `{}` |
 | `setQueue` | `kind`: `song`\|`songs`\|`album`\|`playlist`\|`station`, `ids`: [string], `startIndex` (int, opt), `shuffle` (bool, opt) | `{}` starts playing |
 | `play` / `pause` / `toggle` / `next` / `previous` / `stop` | – | `{}` |
@@ -86,14 +95,14 @@ Engine → Rust unsolicited events (`{"event":...}`):
 
 | event | fields |
 |---|---|
-| `ready` | `authorized` bool, `storefront` string, `version` (MusicKit version), `quality` (`high`\|`standard`, current `music.bitrate`; absent in signed-out mode) |
+| `ready` | `authorized` bool, `storefront` string, `version` (MusicKit version), `quality` (`high`\|`standard`, current `music.bitrate`; absent in signed-out mode). Signed-out mode adds `needsToken: true`, `webTokenAllowed` bool |
 | `auth` | `authorized` bool |
 | `state` | `state`: `none`\|`loading`\|`playing`\|`paused`\|`stopped`\|`ended`\|`waiting`\|`seeking`\|`completed` |
 | `time` | `position` (s, float), `duration` (s, float) — at most ~4 Hz |
 | `item` | `item`: Item or null (now playing changed) |
 | `queue` | `position` int, `length` int |
 | `volume` | `value` float |
-| `error` | `message` string, `fatal` bool |
+| `error` | `message` string, `fatal` bool, optional `code` (`token_rejected`: the cached web token was dropped; sign in again) |
 | `log` | `message` (debug) |
 
 `Item` = `{"id","type","name","artist","album","artworkUrl" (template with {w}x{h}),
@@ -107,7 +116,11 @@ Engine logs go to stderr only; stdout is protocol only.
 2. Else if team_id+key_id+private_key_path: sign ES256 JWT (iss=team_id, kid=key_id,
    iat=now, exp=now+180 days, header alg ES256) with `cryptography`, cache to
    `~/.local/share/amlite/devtoken` until 1 day before exp.
-3. Else emit `{"event":"error","fatal":true,"message":"no developer token configured ..."}`.
+3. Else, if `allow_web_token`, the cached web-player token (`webtoken`, valid > 1 day).
+4. Else start in **signed-out mode** (no Qt loaded; see "Sign-in & developer token sources").
+
+With a web-player token the page runs under `https://music.apple.com/` (the token's
+`root_https_origin` is `apple.com`); own tokens use `[apple].origin`.
 
 ## Rust module contracts (crate `amlite`, all plain sync code unless noted)
 
@@ -223,3 +236,65 @@ if `[apple].allow_web_token` (default true).
 
 Verified live (sandboxed config): token fetched, real catalog search returned results, the login
 popup loads idmsa.apple.com. Completing an Apple ID sign-in needs the user.
+
+## Session persistence (2026-12-11)
+
+MusicKit stores the signed-in session in `localStorage` (`music.<id>.media-user-token`, …).
+Chromium commits localStorage lazily, so:
+
+- engine teardown pumps the Qt event loop (400 ms after deleting the page, 400 ms after the
+  profile) so storage is written;
+- the Rust side restarts/stops the engine asynchronously and gives it up to 5 s
+  (`EXIT_GRACE` in `src/engine.rs`) to exit before killing it — a new engine never opens the
+  profile while the old one still holds it;
+- as a backup the page reports MusicKit's `music.*` entries after sign-in and on every
+  `authorizationStatusDidChange`; the engine writes them to `session.json` (0600; deleted on
+  sign-out) and restores them into localStorage before `MusicKit.configure` on the next start.
+
+After a successful sign-in the app restarts the engine once: Apple's sign-in page leaves
+~100 MB behind, and the fresh engine reloads the saved session.
+
+## Sign-in popup quirks (QtWebEngine)
+
+- A windowless opener gives `window.open()` popups a 0×0 viewport (blank sign-in, ~900 MB
+  layout blow-up). The engine attaches a never-shown 1×1 `QWebEngineView` to its page when
+  `authorize` starts.
+- QtWebEngine exposes WebAuthn, but `PublicKeyCredential.isConditionalMediationAvailable()`
+  etc. never settle; Apple's widget awaits them and hangs after the e-mail step. The engine
+  injects `NO_WEBAUTHN_JS` into every frame (hides passkeys → Apple's password flow).
+- Chromium's own MPRIS player for the engine is disabled
+  (`--disable-features=HardwareMediaKeyHandling,MediaSessionService`).
+
+## Media controls: MPRIS and TrayLyric
+
+- `src/mpris.rs` — `org.mpris.MediaPlayer2.amlite` (mpris-server, glib main loop). All
+  property changes go through one ordered queue. On a new track: Metadata (new trackid,
+  length), then `Seeked(0)` and Position 0; `Seeked` also on any jump > 2 s. `xesam:asText`
+  holds the track's full plain lyrics (omitted when none). Engine states map to
+  Playing / Paused / Stopped; Shuffle and LoopStatus are wired both ways.
+- `src/traylyric.rs` — pushes the live synced line to the Dynamic Music Pill via
+  `org.gnome.Shell.TrayLyric.UpdateLyric(json)` (`{content, time, sender:"amlite", words?,
+  positionMs?}`); watches the bus name, sends nothing when absent or paused, `""` on
+  track change/stop, `♪` during instrumental gaps.
+
+## Packaging
+
+- `scripts/build-deb.sh` → `dist/amlite_<version>_<arch>.deb`: stripped binary
+  (`/usr/bin/amlite`), engine (`/usr/share/amlite/engine/engine.py`, found via
+  `<exe>/../share/amlite/engine`), desktop file, icon, docs. Library dependencies come from
+  `dpkg-shlibdeps`; the PySide6 QtWebEngine modules are listed explicitly.
+- `scripts/install.sh` installs the newest `.deb` with `apt` (resolves dependencies);
+  `--rebuild`, `--uninstall`.
+
+## Testing
+
+| What | How |
+|---|---|
+| Rust unit/integration | `cargo test` (MPRIS/TrayLyric on a private `dbus-daemon`, `tests/common`) |
+| Engine protocol | `python3 -I engine/test_engine.py` (mock + real QtWebEngine, isolated XDG dirs) |
+| GUI | `scripts/headless-tour.sh <dir>` — isolated headless mutter + `dbus-run-session`, mock engine, screenshots; `AMLITE_TOUR_SIGNIN=1 AMLITE_MOCK_ARGS=--no-token` for the sign-in flow |
+| DRM/AAC | `engine.py --probe-media` (Widevine MediaKeys + license request, MSE AAC, optional real playback with `AMLITE_PROBE_AAC`) |
+| Sign-in page | `QTWEBENGINE_REMOTE_DEBUGGING=127.0.0.1:<port>` + a CDP client; `AMLITE_POPUP_SCRIPT`, `AMLITE_POPUP_SHOT` (debug) |
+
+Never run tests that play audio on the user's real account (Apple allows one stream per
+account); real-data UI checks use a copy of the session in a sandbox and read-only calls.
