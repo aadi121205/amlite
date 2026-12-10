@@ -3,5 +3,6 @@
   <gresource prefix="/io/github/amlite/">
     <file preprocess="xml-stripblanks">window.ui</file>
     <file>style.css</file>
+    <file>style-dark.css</file>
   </gresource>
 </gresources>

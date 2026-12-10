@@ -2,10 +2,36 @@
 .track-title { font-weight: 600; }
 .track-sub { opacity: 0.65; font-size: 0.9em; }
 .art { border-radius: 6px; }
-.card-art { border-radius: 10px; }
 .card-title { font-weight: 600; }
 .lyric { font-size: 1.6em; font-weight: 700; opacity: 0.35; transition: opacity 200ms ease; }
 .lyric.current { opacity: 1.0; }
 .lyric.unsynced { opacity: 0.9; font-size: 1.2em; }
 .time-label { font-feature-settings: "tnum"; font-size: 0.85em; opacity: 0.7; }
 .header-art { border-radius: 12px; }
+/* album/playlist cards: square art, text under it, play button revealed on hover/focus */
+.card-open { padding: 6px; }
+.card-art { border-radius: 10px; background-color: alpha(currentColor, 0.08); }
+.card-play { opacity: 0; transition: opacity 150ms ease-in-out; box-shadow: 0 2px 6px alpha(black, 0.35); }
+.album-card:hover .card-play, .album-card:focus-within .card-play { opacity: 1; }
+
+/* ── theme: blue accent, deeper cool-tinted backgrounds in dark mode ── */
+:root {
+  --accent-bg-color: #3584e4;
+  --accent-fg-color: #ffffff;
+  --accent-color: #1c6fd6;
+}
+/* selected sidebar row: blue */
+.navigation-sidebar > row:selected { background-color: alpha(var(--accent-bg-color), 0.28); }
+.navigation-sidebar > row:selected:hover { background-color: alpha(var(--accent-bg-color), 0.36); }
+.navigation-sidebar > row:selected image { color: var(--accent-color); }
+.navigation-sidebar > row:active { background-color: alpha(var(--accent-bg-color), 0.42); }
+/* cards and track rows: blue tint on hover / press */
+.card-open:hover { background-color: alpha(var(--accent-bg-color), 0.16); }
+.card-open:active { background-color: alpha(var(--accent-bg-color), 0.24); }
+.boxed-list > row.activatable:hover { background-color: alpha(var(--accent-bg-color), 0.10); }
+.boxed-list > row.activatable:active { background-color: alpha(var(--accent-bg-color), 0.22); }
+/* sliders */
+scale > trough > highlight { background-color: var(--accent-bg-color); }
+.player-bar { background-color: var(--headerbar-bg-color); }
+/* the FlowBox child wrapper has no hover/selection look of its own: the card button does */
+flowboxchild.card-child, flowboxchild.card-child:hover, flowboxchild.card-child:selected { background: none; padding: 0; }
