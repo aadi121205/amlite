@@ -90,7 +90,8 @@
 
 ### Unverified until a real Apple ID sign-in
 - [x] Apple ID login popup renders Apple's sign-in form (idmsa.apple.com)
-- [x] Login reaches the password and 2FA steps
+- [x] Login reaches the password step and Apple's password check (tested with a fake account)
+- [ ] 2FA step with a real account
 - [ ] Full sign-in completed by the user (2FA)
 - [ ] Session persists across the engine restart after sign-in
 - [ ] Actual DRM audio playback
