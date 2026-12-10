@@ -16,6 +16,8 @@ use crate::art;
 use crate::engine::Engine;
 use crate::integrations::{Integrations, IntegMsg};
 
+mod nowplaying;
+
 /// What the big button on the status page does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StatusAction {
