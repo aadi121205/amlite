@@ -38,17 +38,18 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
 
 /// Load `url` into `pic` asynchronously. If the picture is reused for another URL before
 /// the load finishes, the stale result is dropped.
-pub fn load(pic: &gtk::Picture, url: &str) {
+pub fn load(pic: &gtk::Image, url: &str) {
     pic.set_widget_name(url);
     if url.is_empty() {
         pic.set_paintable(None::<&gdk::Paintable>);
+        pic.set_icon_name(Some("audio-x-generic-symbolic"));
         return;
     }
     if let Some(t) = CACHE.with(|c| c.borrow().get(url).cloned()) {
         pic.set_paintable(Some(&t));
         return;
     }
-    pic.set_paintable(None::<&gdk::Paintable>);
+    pic.set_icon_name(Some("audio-x-generic-symbolic"));
     let weak = pic.downgrade();
     let url = url.to_string();
     glib::spawn_future_local(async move {
@@ -62,11 +63,10 @@ pub fn load(pic: &gtk::Picture, url: &str) {
             }
             c.insert(url.clone(), tex.clone());
         });
-        if let Some(pic) = weak.upgrade() {
-            if pic.widget_name() == url.as_str() {
+        if let Some(pic) = weak.upgrade()
+            && pic.widget_name() == url.as_str() {
                 pic.set_paintable(Some(&tex));
             }
-        }
     });
 }
 

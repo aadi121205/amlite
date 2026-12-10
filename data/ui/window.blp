@@ -244,10 +244,9 @@ Adw.ApplicationWindow window {
                       Box list_header {
                         spacing: 18;
 
-                        Picture list_art {
-                          width-request: 160;
-                          height-request: 160;
-                          content-fit: cover;
+                        Image list_art {
+                          pixel-size: 160;
+                          overflow: hidden;
                           visible: false;
 
                           styles [
@@ -483,6 +482,15 @@ Adw.ApplicationWindow window {
                   }
 
                   Adw.PreferencesGroup {
+                    title: "Performance";
+
+                    Adw.SwitchRow set_low_memory {
+                      title: "Low-memory rendering";
+                      subtitle: "Software rendering: about 50 MB less RAM, slightly more CPU. Applies after restart.";
+                    }
+                  }
+
+                  Adw.PreferencesGroup {
                     title: "Discord";
 
                     Adw.SwitchRow set_discord {
@@ -544,10 +552,9 @@ Adw.ApplicationWindow window {
           "player-bar",
         ]
 
-        Picture now_art {
-          width-request: 52;
-          height-request: 52;
-          content-fit: cover;
+        Image now_art {
+          pixel-size: 52;
+          overflow: hidden;
           valign: center;
 
           styles [

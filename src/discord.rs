@@ -189,11 +189,11 @@ impl Discord {
 
     /// Clear the activity (e.g. on stop). Doesn't reconnect just to clear.
     pub fn clear(&mut self) {
-        if let Some(c) = self.client.as_mut() {
-            if c.clear_activity().is_err() {
-                self.drop_client();
-                return;
-            }
+        if let Some(c) = self.client.as_mut()
+            && c.clear_activity().is_err()
+        {
+            self.drop_client();
+            return;
         }
         self.sent = None;
     }

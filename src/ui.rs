@@ -7,7 +7,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use serde_json::{json, Value};
 
-use amlite::config::Config;
+use amlite::config::{Autoplay, Config};
 use amlite::history::History;
 use amlite::lyrics::{self, Lyrics};
 use amlite::model::TrackInfo;
@@ -41,7 +41,7 @@ pub struct Ui {
     search_entry: gtk::SearchEntry,
     search_results: gtk::Box,
     list_scroll: gtk::ScrolledWindow,
-    list_art: gtk::Picture,
+    list_art: gtk::Image,
     list_title: gtk::Label,
     list_subtitle: gtk::Label,
     list_play: gtk::Button,
@@ -55,7 +55,7 @@ pub struct Ui {
     queue_list: gtk::ListBox,
     lyrics_scroll: gtk::ScrolledWindow,
     lyrics_box: gtk::Box,
-    now_art: gtk::Picture,
+    now_art: gtk::Image,
     now_title: gtk::Label,
     now_artist: gtk::Label,
     shuffle_button: gtk::ToggleButton,
@@ -76,6 +76,7 @@ pub struct Ui {
     set_p8: adw::EntryRow,
     set_origin: adw::EntryRow,
     set_autoplay: adw::ComboRow,
+    set_low_memory: adw::SwitchRow,
     set_discord: adw::SwitchRow,
     set_discord_id: adw::EntryRow,
     set_lastfm: adw::SwitchRow,
@@ -150,19 +151,19 @@ fn clear_box(b: &gtk::Box) {
     }
 }
 
-fn autoplay_index(mode: &str) -> u32 {
+fn autoplay_index(mode: Autoplay) -> u32 {
     match mode {
-        "off" => 0,
-        "apple" => 1,
-        _ => 2,
+        Autoplay::Off => 0,
+        Autoplay::Apple => 1,
+        Autoplay::Mix => 2,
     }
 }
 
-fn autoplay_name(i: u32) -> &'static str {
+fn autoplay_from(i: u32) -> Autoplay {
     match i {
-        0 => "off",
-        1 => "apple",
-        _ => "mix",
+        0 => Autoplay::Off,
+        1 => Autoplay::Apple,
+        _ => Autoplay::Mix,
     }
 }
 
@@ -222,6 +223,7 @@ impl App {
             set_p8: o!("set_p8"),
             set_origin: o!("set_origin"),
             set_autoplay: o!("set_autoplay"),
+            set_low_memory: o!("set_low_memory"),
             set_discord: o!("set_discord"),
             set_discord_id: o!("set_discord_id"),
             set_lastfm: o!("set_lastfm"),
@@ -235,13 +237,14 @@ impl App {
 
         let cfg = Config::load();
         let (engine, events) = Engine::new();
-        let integ = Integrations::spawn(&cfg);
+        // Mock mode never scrobbles / sets presence for fake songs.
+        let integ = Integrations::spawn(&if mock { Config::default() } else { cfg.clone() });
         let this = Rc::new(App {
             ui,
             engine,
             cfg: RefCell::new(cfg),
             mock,
-            history: RefCell::new(History::load()),
+            history: RefCell::new(if mock { History::in_memory() } else { History::load() }),
             integ,
             mpris: RefCell::new(None),
             authorized: Cell::new(false),
@@ -280,7 +283,15 @@ impl App {
         this.start_mpris();
         this.start_engine();
         this.ui.window.present();
+        if let Ok(dir) = std::env::var("AMLITE_TOUR") {
+            crate::tour::run(this.clone(), dir.into());
+        }
         this
+    }
+
+    /// Type into the search box (used by the screenshot tour).
+    pub fn ui_search(&self, q: &str) {
+        self.ui.search_entry.set_text(q);
     }
 
     pub fn toast(&self, msg: &str) {
@@ -423,13 +434,13 @@ impl App {
     }
 
     fn set_autoplay_mode(self: &Rc<Self>, idx: u32) {
-        let name = autoplay_name(idx);
+        let mode = autoplay_from(idx);
         {
             let mut c = self.cfg.borrow_mut();
-            if c.playback.autoplay == name {
+            if c.playback.autoplay == mode {
                 return;
             }
-            c.playback.autoplay = name.to_string();
+            c.playback.autoplay = mode;
             let _ = c.save();
         }
         if self.ui.autoplay_dropdown.selected() != idx {
@@ -442,14 +453,14 @@ impl App {
     }
 
     fn apply_autoplay(self: &Rc<Self>) {
-        let mode = self.cfg.borrow().playback.autoplay.clone();
-        self.engine.send(json!({"cmd": "setAutoplay", "on": mode == "apple"}));
-        self.ui.queue_mode_label.set_label(match mode.as_str() {
-            "apple" => "Autoplay: Apple Music station continues after the queue",
-            "mix" => "Autoplay: amlite Mix picks the next songs from your taste and similar artists",
-            _ => "Autoplay off",
+        let mode = self.cfg.borrow().playback.autoplay;
+        self.engine.send(json!({"cmd": "setAutoplay", "on": mode == Autoplay::Apple}));
+        self.ui.queue_mode_label.set_label(match mode {
+            Autoplay::Apple => "Autoplay: Apple Music station continues after the queue",
+            Autoplay::Mix => "Autoplay: amlite Mix picks the next songs from your taste and similar artists",
+            Autoplay::Off => "Autoplay off",
         });
-        if mode == "mix" {
+        if mode == Autoplay::Mix {
             crate::autoplay::maybe_fill(self);
         }
     }
@@ -489,7 +500,8 @@ impl App {
         match kind {
             "ready" => {
                 *self.storefront.borrow_mut() = ev["storefront"].as_str().unwrap_or("us").to_string();
-                self.ui.autoplay_dropdown.set_selected(autoplay_index(&self.cfg.borrow().playback.autoplay));
+                let idx = autoplay_index(self.cfg.borrow().playback.autoplay);
+                self.ui.autoplay_dropdown.set_selected(idx);
                 self.apply_autoplay();
                 self.engine.send(json!({"cmd": "volume", "value": self.ui.volume_adj.value()}));
                 self.set_authorized(ev["authorized"].as_bool().unwrap_or(false));
@@ -539,11 +551,10 @@ impl App {
                     self.toast(msg);
                 }
             }
-            "exited" => {
-                if self.ui.stack.visible_child_name().as_deref() != Some("status") {
+            "exited"
+                if self.ui.stack.visible_child_name().as_deref() != Some("status") => {
                     self.toast("Playback engine stopped — use Menu → Restart engine");
                 }
-            }
             "log" => eprintln!("[engine] {}", ev["message"].as_str().unwrap_or("")),
             _ => {}
         }
@@ -574,15 +585,14 @@ impl App {
         self.update_lyric_line(pos);
 
         // Last.fm scrobble once the rule is met.
-        if !self.scrobbled.get() {
-            if let Some(t) = self.current.borrow().as_ref() {
+        if !self.scrobbled.get()
+            && let Some(t) = self.current.borrow().as_ref() {
                 let d = if dur > 0.0 { dur } else { t.duration_ms as f64 / 1000.0 };
                 if amlite::lastfm::should_scrobble(d, self.played_secs.get()) {
                     self.scrobbled.set(true);
-                    self.integ.send(IntegMsg::Scrobble(t.clone(), self.started_unix.get()));
+                    self.integ.send(IntegMsg::Scrobble(t.clone(), self.started_unix.get() as i64));
                 }
             }
-        }
     }
 
     fn finish_track_accounting(&self) {
@@ -595,7 +605,9 @@ impl App {
         } else if played > 0.5 {
             h.record_skip(&prev, played);
         }
-        let _ = h.save();
+        if !self.mock {
+            let _ = h.save();
+        }
     }
 
     fn on_item(self: &Rc<Self>, item: Option<TrackInfo>) {
@@ -652,14 +664,13 @@ impl App {
             let mut found: Option<Lyrics> = None;
             if !t.id.is_empty() && !t.id.starts_with("i.") {
                 let path = format!("/v1/catalog/{{{{storefrontId}}}}/songs/{}/lyrics", t.id);
-                if let Ok(v) = this.engine.api(&path, json!({})).await {
-                    if let Some(ttml) = v.pointer("/data/0/attributes/ttml").and_then(Value::as_str) {
-                        found = lyrics::parse_ttml(ttml).filter(|l| !l.lines.is_empty());
+                if let Ok(v) = this.engine.api(&path, json!({})).await
+                    && let Some(ttml) = v.pointer("/data/0/attributes/ttml").and_then(Value::as_str) {
+                        found = Some(lyrics::parse_ttml(ttml)).filter(|l| !l.lines.is_empty());
                     }
-                }
             }
             if found.is_none() {
-                let (a, n, al, d) = (t.artist.clone(), t.name.clone(), t.album.clone(), t.duration_ms / 1000);
+                let (a, n, al, d) = (t.artist.clone(), t.name.clone(), t.album.clone(), t.duration_ms as f64 / 1000.0);
                 found = gio::spawn_blocking(move || lyrics::fetch_lrclib(&a, &n, &al, d))
                     .await
                     .ok()
@@ -694,7 +705,10 @@ impl App {
             let lbl = gtk::Label::new(Some(&line.text));
             lbl.set_wrap(true);
             lbl.set_xalign(0.0);
-            lbl.add_css_class(if l.synced { "lyric" } else { "unsynced" });
+            lbl.add_css_class("lyric");
+            if !l.synced {
+                lbl.add_css_class("unsynced");
+            }
             if l.synced {
                 let e = self.engine.clone();
                 let start = line.start_ms as f64 / 1000.0;
@@ -726,13 +740,12 @@ impl App {
         }
         if let Some(lbl) = idx.and_then(|i| labels.get(i)) {
             lbl.add_css_class("current");
-            if self.ui.stack.visible_child_name().as_deref() == Some("lyrics") {
-                if let Some(p) = lbl.compute_point(&self.ui.lyrics_box, &gtk::graphene::Point::new(0.0, 0.0)) {
+            if self.ui.stack.visible_child_name().as_deref() == Some("lyrics")
+                && let Some(p) = lbl.compute_point(&self.ui.lyrics_box, &gtk::graphene::Point::new(0.0, 0.0)) {
                     let adj = self.ui.lyrics_scroll.vadjustment();
                     let target = p.y() as f64 - adj.page_size() * 0.35;
                     adj.set_value(target.clamp(0.0, (adj.upper() - adj.page_size()).max(0.0)));
                 }
-            }
         }
     }
 
@@ -740,6 +753,16 @@ impl App {
 
     pub fn navigate(self: &Rc<Self>, page: &str) {
         self.ui.back_button.set_visible(false);
+        let mut i = 0;
+        while let Some(row) = self.ui.sidebar_list.row_at_index(i) {
+            if row.widget_name() == page {
+                if self.ui.sidebar_list.selected_row().as_ref() != Some(&row) {
+                    self.ui.sidebar_list.select_row(Some(&row));
+                }
+                break;
+            }
+            i += 1;
+        }
         let title = match page {
             "search" => "Search",
             "foryou" => "For You",
@@ -813,10 +836,9 @@ impl App {
             .subtitle_lines(1)
             .activatable(true)
             .build();
-        let pic = gtk::Picture::builder()
-            .width_request(40)
-            .height_request(40)
-            .content_fit(gtk::ContentFit::Cover)
+        let pic = gtk::Image::builder()
+            .pixel_size(40)
+            .overflow(gtk::Overflow::Hidden)
             .valign(gtk::Align::Center)
             .css_classes(["art"])
             .build();
@@ -862,10 +884,9 @@ impl App {
             .unwrap_or_default();
         let art_url = a.pointer("/artwork/url").and_then(Value::as_str).unwrap_or("");
         let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let pic = gtk::Picture::builder()
-            .width_request(150)
-            .height_request(150)
-            .content_fit(gtk::ContentFit::Cover)
+        let pic = gtk::Image::builder()
+            .pixel_size(150)
+            .overflow(gtk::Overflow::Hidden)
             .css_classes(["card-art"])
             .build();
         art::load(&pic, &art::sized(art_url, 300));
@@ -1023,7 +1044,7 @@ impl App {
         });
     }
 
-    fn play_list_ctx(self: &Rc<Self>, index: usize, shuffle: bool) {
+    pub fn play_list_ctx(self: &Rc<Self>, index: usize, shuffle: bool) {
         let ctx = self.list_ctx.borrow().clone();
         if ctx.tracks.is_empty() {
             return;
@@ -1116,9 +1137,9 @@ impl App {
 
     // ───────────────────────────── search ─────────────────────────────
 
-    fn search(self: &Rc<Self>, q: String) {
-        let gen = self.search_gen.get() + 1;
-        self.search_gen.set(gen);
+    pub fn search(self: &Rc<Self>, q: String) {
+        let generation = self.search_gen.get() + 1;
+        self.search_gen.set(generation);
         let this = self.clone();
         glib::spawn_future_local(async move {
             let res = this
@@ -1128,7 +1149,7 @@ impl App {
                     json!({"term": q, "types": "songs,albums,artists,playlists", "limit": 12}),
                 )
                 .await;
-            if this.search_gen.get() != gen {
+            if this.search_gen.get() != generation {
                 return; // a newer search superseded this one
             }
             let v = match res {
@@ -1209,14 +1230,15 @@ impl App {
     // ───────────────────────────── settings ─────────────────────────────
 
     fn load_settings_into_form(&self) {
-        let c = self.cfg.borrow();
+        let c = self.cfg.borrow().clone();
         let ui = &self.ui;
         ui.set_token.set_text(&c.apple.developer_token);
         ui.set_team.set_text(&c.apple.team_id);
         ui.set_key_id.set_text(&c.apple.key_id);
         ui.set_p8.set_text(&c.apple.private_key_path);
         ui.set_origin.set_text(&c.apple.origin);
-        ui.set_autoplay.set_selected(autoplay_index(&c.playback.autoplay));
+        ui.set_autoplay.set_selected(autoplay_index(c.playback.autoplay));
+        ui.set_low_memory.set_active(c.ui.low_memory);
         ui.set_discord.set_active(c.discord.enabled);
         ui.set_discord_id.set_text(&c.discord.client_id);
         ui.set_lastfm.set_active(c.lastfm.enabled);
@@ -1243,6 +1265,7 @@ impl App {
             c.apple.key_id = ui.set_key_id.text().trim().to_string();
             c.apple.private_key_path = ui.set_p8.text().trim().to_string();
             c.apple.origin = ui.set_origin.text().trim().to_string();
+            c.ui.low_memory = ui.set_low_memory.is_active();
             c.discord.enabled = ui.set_discord.is_active();
             c.discord.client_id = ui.set_discord_id.text().trim().to_string();
             c.lastfm.enabled = ui.set_lastfm.is_active();

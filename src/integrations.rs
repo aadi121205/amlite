@@ -10,7 +10,7 @@ use amlite::model::TrackInfo;
 pub enum IntegMsg {
     Track(TrackInfo),
     State { track: TrackInfo, position: f64, playing: bool },
-    Scrobble(TrackInfo, u64),
+    Scrobble(TrackInfo, i64),
     Clear,
     /// New config, plus a Last.fm password to exchange for a session key (never stored).
     Reconfigure(Config, Option<String>),
@@ -50,11 +50,10 @@ fn worker(cfg: Config, rx: mpsc::Receiver<IntegMsg>) {
                 if let Some(d) = discord.as_mut() {
                     d.set(&t, 0.0, true);
                 }
-                if let Some(l) = lastfm.as_mut() {
-                    if let Err(e) = l.now_playing(&t) {
+                if let Some(l) = lastfm.as_mut()
+                    && let Err(e) = l.now_playing(&t) {
                         eprintln!("[lastfm] now playing: {e}");
                     }
-                }
             }
             IntegMsg::State { track, position, playing } => {
                 if let Some(d) = discord.as_mut() {
@@ -62,11 +61,10 @@ fn worker(cfg: Config, rx: mpsc::Receiver<IntegMsg>) {
                 }
             }
             IntegMsg::Scrobble(t, started) => {
-                if let Some(l) = lastfm.as_mut() {
-                    if let Err(e) = l.scrobble(&t, started) {
+                if let Some(l) = lastfm.as_mut()
+                    && let Err(e) = l.scrobble(&t, started) {
                         eprintln!("[lastfm] scrobble: {e}");
                     }
-                }
             }
             IntegMsg::Clear => {
                 if let Some(d) = discord.as_mut() {

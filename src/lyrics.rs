@@ -404,6 +404,9 @@ pub fn parse_ttml(src: &str) -> Lyrics {
 
 // ---------------------------------------------------------------- LRC
 
+/// Enhanced-LRC word: (start ms, text).
+type TimedChunk = (u64, String);
+
 /// Parse a `[mm:ss.xx]`-style tag body as a timestamp.
 fn lrc_time(tag: &str) -> Option<u64> {
     let tag = tag.trim();
@@ -418,7 +421,8 @@ fn lrc_time(tag: &str) -> Option<u64> {
 /// If no line has a timestamp, the text is returned unsynced via [`parse_plain`].
 pub fn parse_lrc(src: &str) -> Lyrics {
     let mut offset: i64 = 0;
-    let mut timed: Vec<(u64, String, Vec<(u64, String)>)> = Vec::new();
+    // (timestamp, line text, enhanced-LRC word starts)
+    let mut timed: Vec<(u64, String, Vec<TimedChunk>)> = Vec::new();
     let mut untimed = String::new();
 
     for raw in src.lines() {
@@ -588,10 +592,10 @@ pub fn fetch_lrclib(artist: &str, title: &str, album: &str, duration_s: f64) -> 
     if duration_s > 0.0 {
         p.push(("duration", dur.as_str()));
     }
-    if let Some((200, body)) = http_get(&agent, &format!("{LRCLIB}/api/get"), &p) {
-        if let Some(l) = serde_json::from_str::<Value>(&body).ok().and_then(|v| from_lrclib_json(&v)) {
-            return Some(l);
-        }
+    if let Some((200, body)) = http_get(&agent, &format!("{LRCLIB}/api/get"), &p)
+        && let Some(l) = serde_json::from_str::<Value>(&body).ok().and_then(|v| from_lrclib_json(&v))
+    {
+        return Some(l);
     }
     let clean = clean_title(title);
     let (200, body) = http_get(&agent, &format!("{LRCLIB}/api/search"), &[("artist_name", artist), ("track_name", &clean)])?

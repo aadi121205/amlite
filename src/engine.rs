@@ -64,8 +64,8 @@ impl Engine {
     /// (Re)start the engine process.
     pub fn start(self: &Rc<Self>, python: &str, mock: bool) {
         self.stop();
-        let gen = self.generation.get() + 1;
-        self.generation.set(gen);
+        let generation = self.generation.get() + 1;
+        self.generation.set(generation);
 
         let mut cmd = Command::new(python);
         cmd.arg("-I").arg(engine_script());
@@ -110,7 +110,7 @@ impl Engine {
         glib::spawn_future_local(async move {
             while let Ok(msg) = rx.recv().await {
                 let Some(this) = this.upgrade() else { return };
-                if this.generation.get() != gen {
+                if this.generation.get() != generation {
                     return; // superseded by a restart
                 }
                 match msg {

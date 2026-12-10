@@ -29,6 +29,9 @@ widevine_path = ""             # empty = auto-detect (Chrome, Cider, chromium)
 [playback]
 autoplay = "mix"               # "off" | "apple" | "mix"
 
+[ui]
+low_memory = false             # software (cairo) rendering: ~50 MB less RAM, more CPU
+
 [discord]
 enabled = false
 client_id = ""                 # your own Discord application id
@@ -47,6 +50,7 @@ pub struct Config {
     pub apple: AppleConfig,
     pub engine: EngineConfig,
     pub playback: PlaybackConfig,
+    pub ui: UiConfig,
     pub discord: DiscordConfig,
     pub lastfm: LastfmConfig,
 }
@@ -135,6 +139,14 @@ impl fmt::Display for Autoplay {
 #[serde(default)]
 pub struct PlaybackConfig {
     pub autoplay: Autoplay,
+}
+
+/// `[ui]` — window rendering.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Use GTK's cairo (software) renderer instead of GL/Vulkan: much less RAM, more CPU.
+    pub low_memory: bool,
 }
 
 /// `[discord]` — rich presence.

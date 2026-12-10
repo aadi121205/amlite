@@ -2,6 +2,7 @@ mod art;
 mod autoplay;
 mod engine;
 mod integrations;
+mod tour;
 mod ui;
 
 use std::cell::RefCell;
@@ -19,6 +20,12 @@ fn main() -> gtk::glib::ExitCode {
     let mut args: Vec<String> = std::env::args().collect();
     let mock = std::env::var_os("AMLITE_MOCK").is_some() || args.iter().any(|a| a == "--mock");
     args.retain(|a| a != "--mock");
+
+    // Renderer must be chosen before GTK initialises.
+    if std::env::var_os("GSK_RENDERER").is_none() && amlite::config::Config::load().ui.low_memory {
+        // SAFETY: single-threaded at this point, before any GTK/GLib threads exist.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
 
     let app = adw::Application::builder().application_id(APP_ID).build();
     let state: Rc<RefCell<Option<Rc<ui::App>>>> = Rc::default();
