@@ -30,17 +30,33 @@
 - [x] Fixed a RefCell double-borrow panic
 - [x] Mock mode no longer writes real history or sends scrobbles
 - [x] "Low-memory rendering" setting (`[ui] low_memory`), uses GTK's cairo renderer
+- [x] **Sign in with Apple, no Apple Developer account needed**
+  - With no token configured, the engine starts in a Qt-free signed-out mode
+  - `fetchToken` reads the developer token that the music.apple.com web player passes to MusicKit
+  - The token is cached with mode 0600 in `~/.local/share/amlite/webtoken`, then the engine restarts
+  - The page runs under the `https://music.apple.com/` origin, and Apple's own sign-in window (idmsa.apple.com) opens
+  - A rotated token (`token_rejected`) is dropped and fetched again on the next sign-in
+  - Can be turned off with `[apple] allow_web_token = false` or the Settings switch
+  - New sign-in page (Sign in with Apple, a progress spinner, a "Use my own developer token…" link) with a state machine that survives engine restarts
+  - Verified live in a sandboxed config: token fetched, a real catalog search returned results, the login popup loads idmsa.apple.com
+  - Mock sign-in tour passes (`AMLITE_TOUR_SIGNIN=1 AMLITE_MOCK_ARGS=--no-token scripts/headless-tour.sh`)
+- [x] Engine memory cut by about 33%: ~289 MB down to ~195 MB PSS, single process
+  - Qt software backends forced
+  - Vulkan/EGL drivers kept from loading
+  - `--single-process`
+  - malloc tuning
+  - Widevine + MSE AAC re-verified with `engine.py --probe-media`
+- [x] Tests: 59 Rust tests, 10/10 engine tests (new: web token extraction, signed-out mode); clippy: 0 warnings
 
 ### Memory
 - UI process: 76 MB PSS by default, 28 MB with low-memory rendering (measured headless)
-- Engine with the page loaded: about 205 MB (python/Chromium 168 MB + 2 helper processes). An optimisation pass is in progress.
+- Engine: about 195 MB PSS, single process (was about 289 MB)
 
-### Unverified until a real developer token is available
+### Unverified until a real Apple ID sign-in
 - [ ] Actual DRM audio playback
-- [ ] Apple ID login popup
+- [x] Apple ID login popup loads (idmsa.apple.com). A full sign-in hasn't been done yet
 - [ ] Item mapping on real data
 
 ### Next
-- [ ] Engine memory optimisation
-- [ ] Real-account test (needs a developer token from the user)
+- [ ] User completes a real Apple ID sign-in and plays a song (first real DRM playback test)
 - [ ] Packaging (.desktop / install script)

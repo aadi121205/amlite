@@ -26,6 +26,8 @@ pub struct Engine {
     pending: RefCell<HashMap<u64, Reply>>,
     events_tx: async_channel::Sender<Value>,
     generation: Cell<u64>,
+    /// Extra args for the mock engine (used by the screenshot tour).
+    pub mock_args: RefCell<Vec<String>>,
 }
 
 pub fn engine_script() -> PathBuf {
@@ -57,6 +59,7 @@ impl Engine {
             pending: RefCell::new(HashMap::new()),
             events_tx,
             generation: Cell::new(0),
+            mock_args: RefCell::new(Vec::new()),
         });
         (e, events_rx)
     }
@@ -70,7 +73,7 @@ impl Engine {
         let mut cmd = Command::new(python);
         cmd.arg("-I").arg(engine_script());
         if mock {
-            cmd.arg("--mock");
+            cmd.arg("--mock").args(self.mock_args.borrow().iter());
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         let mut child = match cmd.spawn() {

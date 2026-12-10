@@ -16,6 +16,15 @@ use crate::art;
 use crate::engine::Engine;
 use crate::integrations::{Integrations, IntegMsg};
 
+/// What the big button on the status page does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StatusAction {
+    None,
+    SignIn,
+    Settings,
+    Restart,
+}
+
 /// What the "list" page is currently showing, so Play/Shuffle/row activation know what to queue.
 #[derive(Default, Clone)]
 struct ListCtx {
@@ -38,6 +47,8 @@ pub struct Ui {
     stack: gtk::Stack,
     status_page: adw::StatusPage,
     status_button: gtk::Button,
+    status_spinner: gtk::Spinner,
+    status_alt_button: gtk::Button,
     search_entry: gtk::SearchEntry,
     search_results: gtk::Box,
     list_scroll: gtk::ScrolledWindow,
@@ -70,6 +81,7 @@ pub struct Ui {
     autoplay_dropdown: gtk::DropDown,
     volume_adj: gtk::Adjustment,
     // settings
+    set_web_token: adw::SwitchRow,
     set_token: adw::PasswordEntryRow,
     set_team: adw::EntryRow,
     set_key_id: adw::EntryRow,
@@ -118,6 +130,12 @@ pub struct App {
     grid_next: RefCell<Option<(String, String)>>, // (next path, kind)
     nav_back: RefCell<Vec<String>>,
     search_gen: Cell<u64>,
+    // sign-in state machine
+    engine_ready: Cell<bool>,
+    needs_token: Cell<bool>,
+    /// The user asked to sign in; keep going through engine restarts until done.
+    signin_pending: Cell<bool>,
+    status_action: Cell<StatusAction>,
     pub mix_busy: Cell<bool>,
 }
 
@@ -186,6 +204,8 @@ impl App {
             stack: o!("stack"),
             status_page: o!("status_page"),
             status_button: o!("status_button"),
+            status_spinner: o!("status_spinner"),
+            status_alt_button: o!("status_alt_button"),
             search_entry: o!("search_entry"),
             search_results: o!("search_results"),
             list_scroll: o!("list_scroll"),
@@ -217,6 +237,7 @@ impl App {
             dur_label: o!("dur_label"),
             autoplay_dropdown: o!("autoplay_dropdown"),
             volume_adj: o!("volume_adj"),
+            set_web_token: o!("set_web_token"),
             set_token: o!("set_token"),
             set_team: o!("set_team"),
             set_key_id: o!("set_key_id"),
@@ -266,6 +287,10 @@ impl App {
             grid_next: RefCell::new(None),
             nav_back: RefCell::new(Vec::new()),
             search_gen: Cell::new(0),
+            engine_ready: Cell::new(false),
+            needs_token: Cell::new(false),
+            signin_pending: Cell::new(false),
+            status_action: Cell::new(StatusAction::None),
             mix_busy: Cell::new(false),
         });
 
@@ -280,13 +305,24 @@ impl App {
             }
         });
 
+        if let Ok(args) = std::env::var("AMLITE_MOCK_ARGS") {
+            *this.engine.mock_args.borrow_mut() = args.split_whitespace().map(String::from).collect();
+        }
         this.start_mpris();
         this.start_engine();
         this.ui.window.present();
         if let Ok(dir) = std::env::var("AMLITE_TOUR") {
-            crate::tour::run(this.clone(), dir.into());
+            if std::env::var("AMLITE_TOUR_SIGNIN").is_ok_and(|v| !v.is_empty()) {
+                crate::tour::run_signin(this.clone(), dir.into());
+            } else {
+                crate::tour::run(this.clone(), dir.into());
+            }
         }
         this
+    }
+
+    pub fn ui_page(&self) -> Option<String> {
+        self.ui.stack.visible_child_name().map(|s| s.to_string())
     }
 
     /// Type into the search box (used by the screenshot tour).
@@ -299,16 +335,59 @@ impl App {
     }
 
     pub fn start_engine(self: &Rc<Self>) {
-        self.show_status("Starting…", "Launching the playback engine", false);
+        self.engine_ready.set(false);
+        if self.signin_pending.get() {
+            self.show_busy("Connecting to Apple Music…", "Starting the playback engine");
+        } else {
+            self.show_status("Starting…", "Launching the playback engine", StatusAction::None);
+            self.ui.status_spinner.set_visible(true);
+        }
         let python = self.cfg.borrow().engine.python.clone();
         self.engine.start(if python.is_empty() { "python3" } else { &python }, self.mock);
     }
 
-    fn show_status(&self, title: &str, desc: &str, settings_button: bool) {
-        self.ui.status_page.set_title(title);
-        self.ui.status_page.set_description(Some(desc));
-        self.ui.status_button.set_visible(settings_button);
-        self.ui.stack.set_visible_child_name("status");
+    fn show_status(&self, title: &str, desc: &str, action: StatusAction) {
+        let ui = &self.ui;
+        ui.status_page.set_title(title);
+        ui.status_page.set_description(Some(desc));
+        self.status_action.set(action);
+        ui.status_button.set_visible(action != StatusAction::None);
+        ui.status_button.set_sensitive(true);
+        ui.status_button.set_label(match action {
+            StatusAction::SignIn => "Sign in with Apple",
+            StatusAction::Settings => "Open Settings",
+            StatusAction::Restart => "Try again",
+            StatusAction::None => "",
+        });
+        ui.status_page.set_icon_name(Some(match action {
+            StatusAction::SignIn => "avatar-default-symbolic",
+            StatusAction::Settings | StatusAction::Restart => "dialog-warning-symbolic",
+            StatusAction::None => "audio-x-generic-symbolic",
+        }));
+        ui.status_spinner.set_visible(false);
+        ui.status_spinner.set_spinning(false);
+        ui.status_alt_button.set_visible(matches!(action, StatusAction::SignIn | StatusAction::Restart));
+        ui.content_page.set_title(if self.authorized.get() { "amlite" } else { "Sign in" });
+        ui.sidebar_list.unselect_all();
+        // The header "Sign in" button is redundant while the sign-in page is showing.
+        ui.account_button.set_visible(false);
+        ui.stack.set_visible_child_name("status");
+    }
+
+    /// Status page with a spinner and no actions (sign-in in progress).
+    fn show_busy(&self, title: &str, desc: &str) {
+        self.show_status(title, desc, StatusAction::None);
+        self.ui.status_page.set_icon_name(Some("avatar-default-symbolic"));
+        self.ui.status_spinner.set_visible(true);
+        self.ui.status_spinner.set_spinning(true);
+    }
+
+    fn show_signin_page(&self) {
+        self.show_status(
+            "Sign in to Apple Music",
+            "Sign in with your Apple ID in Apple's own sign-in window. Your password goes only to Apple; amlite remembers the session afterwards.",
+            StatusAction::SignIn,
+        );
     }
 
     // ───────────────────────────── signals ─────────────────────────────
@@ -366,13 +445,14 @@ impl App {
         let t = self.clone();
         ui.account_button.connect_clicked(move |_| t.authorize());
         let t = self.clone();
-        ui.status_button.connect_clicked(move |_| {
-            if t.ui.status_button.label().as_deref() == Some("Sign in") {
-                t.authorize();
-            } else {
-                t.navigate("settings");
-            }
+        ui.status_button.connect_clicked(move |_| match t.status_action.get() {
+            StatusAction::SignIn => t.authorize(),
+            StatusAction::Settings => t.navigate("settings"),
+            StatusAction::Restart => t.start_engine(),
+            StatusAction::None => {}
         });
+        let t = self.clone();
+        ui.status_alt_button.connect_clicked(move |_| t.navigate("settings"));
 
         // Search
         let t = self.clone();
@@ -454,7 +534,9 @@ impl App {
 
     fn apply_autoplay(self: &Rc<Self>) {
         let mode = self.cfg.borrow().playback.autoplay;
-        self.engine.send(json!({"cmd": "setAutoplay", "on": mode == Autoplay::Apple}));
+        if self.engine_ready.get() && !self.needs_token.get() {
+            self.engine.send(json!({"cmd": "setAutoplay", "on": mode == Autoplay::Apple}));
+        }
         self.ui.queue_mode_label.set_label(match mode {
             Autoplay::Apple => "Autoplay: Apple Music station continues after the queue",
             Autoplay::Mix => "Autoplay: amlite Mix picks the next songs from your taste and similar artists",
@@ -465,12 +547,67 @@ impl App {
         }
     }
 
-    fn authorize(self: &Rc<Self>) {
+    /// "Sign in with Apple": get a developer token if needed (restarting the engine with it),
+    /// then open Apple's sign-in window. Survives engine restarts via `signin_pending`.
+    pub fn authorize(self: &Rc<Self>) {
+        self.signin_pending.set(true);
+        if self.engine_ready.get() {
+            self.continue_signin();
+        } else {
+            self.start_engine();
+        }
+    }
+
+    fn signin_failed(&self, msg: &str) {
+        self.signin_pending.set(false);
+        self.show_signin_page();
+        self.ui.status_page.set_description(Some(&format!("Sign-in didn't finish: {msg}")));
+    }
+
+    fn continue_signin(self: &Rc<Self>) {
+        if !self.signin_pending.get() {
+            return;
+        }
         let t = self.clone();
+        if self.needs_token.get() {
+            if !self.cfg.borrow().apple.allow_web_token {
+                self.signin_pending.set(false);
+                self.show_status(
+                    "Developer token needed",
+                    "Web-player sign-in is turned off. Add your own MusicKit developer token or .p8 key in Settings.",
+                    StatusAction::Settings,
+                );
+                return;
+            }
+            self.show_busy("Connecting to Apple Music…", "Getting Apple Music ready (one moment)");
+            glib::spawn_future_local(async move {
+                match t.engine.request(json!({"cmd": "fetchToken"})).await {
+                    Ok(_) => {
+                        if t.mock {
+                            // the mock "restarts" into a signed-out session
+                            *t.engine.mock_args.borrow_mut() = vec!["--unauthorized".into()];
+                        }
+                        t.start_engine(); // comes back via "ready" → continue_signin
+                    }
+                    Err(e) => t.signin_failed(&e),
+                }
+            });
+            return;
+        }
+        self.show_busy(
+            "Waiting for Apple sign-in…",
+            "Finish signing in with your Apple ID in the Apple window that just opened.",
+        );
         glib::spawn_future_local(async move {
-            match t.engine.request(json!({"cmd": "authorize"})).await {
-                Ok(v) => t.set_authorized(v["authorized"].as_bool().unwrap_or(false)),
-                Err(e) => t.toast(&format!("Sign-in failed: {e}")),
+            let res = t.engine.request(json!({"cmd": "authorize"})).await;
+            t.signin_pending.set(false);
+            match res {
+                Ok(v) if v["authorized"].as_bool().unwrap_or(false) => {
+                    t.set_authorized(true);
+                    t.toast("Signed in to Apple Music");
+                }
+                Ok(_) => t.signin_failed("the sign-in window was closed"),
+                Err(e) => t.signin_failed(&e),
             }
         });
     }
@@ -483,13 +620,8 @@ impl App {
             if changed || self.ui.stack.visible_child_name().as_deref() == Some("status") {
                 self.navigate("foryou");
             }
-        } else {
-            self.ui.status_button.set_label("Sign in");
-            self.show_status(
-                "Sign in to Apple Music",
-                "A small Apple sign-in window opens once; amlite remembers you afterwards.",
-                true,
-            );
+        } else if !self.signin_pending.get() {
+            self.show_signin_page();
         }
     }
 
@@ -500,11 +632,24 @@ impl App {
         match kind {
             "ready" => {
                 *self.storefront.borrow_mut() = ev["storefront"].as_str().unwrap_or("us").to_string();
+                self.engine_ready.set(true);
+                self.needs_token.set(ev["needsToken"].as_bool().unwrap_or(false));
                 let idx = autoplay_index(self.cfg.borrow().playback.autoplay);
                 self.ui.autoplay_dropdown.set_selected(idx);
-                self.apply_autoplay();
-                self.engine.send(json!({"cmd": "volume", "value": self.ui.volume_adj.value()}));
-                self.set_authorized(ev["authorized"].as_bool().unwrap_or(false));
+                if !self.needs_token.get() {
+                    self.apply_autoplay();
+                }
+                let authorized = ev["authorized"].as_bool().unwrap_or(false);
+                if !self.needs_token.get() {
+                    self.engine.send(json!({"cmd": "volume", "value": self.ui.volume_adj.value()}));
+                }
+                if authorized {
+                    self.signin_pending.set(false);
+                }
+                self.set_authorized(authorized);
+                if self.signin_pending.get() {
+                    self.continue_signin();
+                }
             }
             "auth" => self.set_authorized(ev["authorized"].as_bool().unwrap_or(false)),
             "state" => {
@@ -545,16 +690,26 @@ impl App {
             "error" => {
                 let msg = ev["message"].as_str().unwrap_or("error");
                 if ev["fatal"].as_bool().unwrap_or(false) {
-                    self.ui.status_button.set_label("Open Settings");
-                    self.show_status("Can't start playback engine", msg, true);
+                    self.engine_ready.set(false);
+                    self.signin_pending.set(false);
+                    if ev["code"].as_str() == Some("token_rejected") {
+                        // Engine dropped the stale token; signing in again restarts it and fetches a new one.
+                        self.authorized.set(false);
+                        self.show_signin_page();
+                        self.ui.status_page.set_description(Some(msg));
+                    } else {
+                        self.show_status("Can't start playback engine", msg, StatusAction::Restart);
+                    }
                 } else {
                     self.toast(msg);
                 }
             }
-            "exited"
-                if self.ui.stack.visible_child_name().as_deref() != Some("status") => {
+            "exited" => {
+                self.engine_ready.set(false);
+                if self.ui.stack.visible_child_name().as_deref() != Some("status") {
                     self.toast("Playback engine stopped — use Menu → Restart engine");
                 }
+            }
             "log" => eprintln!("[engine] {}", ev["message"].as_str().unwrap_or("")),
             _ => {}
         }
@@ -753,6 +908,7 @@ impl App {
 
     pub fn navigate(self: &Rc<Self>, page: &str) {
         self.ui.back_button.set_visible(false);
+        self.ui.account_button.set_visible(!self.authorized.get() && !self.signin_pending.get());
         let mut i = 0;
         while let Some(row) = self.ui.sidebar_list.row_at_index(i) {
             if row.widget_name() == page {
@@ -1232,6 +1388,7 @@ impl App {
     fn load_settings_into_form(&self) {
         let c = self.cfg.borrow().clone();
         let ui = &self.ui;
+        ui.set_web_token.set_active(c.apple.allow_web_token);
         ui.set_token.set_text(&c.apple.developer_token);
         ui.set_team.set_text(&c.apple.team_id);
         ui.set_key_id.set_text(&c.apple.key_id);
@@ -1254,6 +1411,7 @@ impl App {
         {
             let mut c = self.cfg.borrow_mut();
             let before = (
+                c.apple.allow_web_token,
                 c.apple.developer_token.clone(),
                 c.apple.team_id.clone(),
                 c.apple.key_id.clone(),
@@ -1261,6 +1419,7 @@ impl App {
                 c.apple.origin.clone(),
             );
             c.apple.developer_token = ui.set_token.text().trim().to_string();
+            c.apple.allow_web_token = ui.set_web_token.is_active();
             c.apple.team_id = ui.set_team.text().trim().to_string();
             c.apple.key_id = ui.set_key_id.text().trim().to_string();
             c.apple.private_key_path = ui.set_p8.text().trim().to_string();
@@ -1274,6 +1433,7 @@ impl App {
             c.lastfm.username = ui.set_lastfm_user.text().trim().to_string();
             engine_changed = before
                 != (
+                    c.apple.allow_web_token,
                     c.apple.developer_token.clone(),
                     c.apple.team_id.clone(),
                     c.apple.key_id.clone(),

@@ -174,15 +174,38 @@ Adw.ApplicationWindow window {
                   title: "Starting…";
                   description: "Launching the playback engine";
 
-                  child: Button status_button {
+                  child: Box {
+                    orientation: vertical;
                     halign: center;
-                    label: "Open Settings";
-                    visible: false;
+                    spacing: 12;
 
-                    styles [
-                      "pill",
-                      "suggested-action",
-                    ]
+                    Button status_button {
+                      halign: center;
+                      label: "Open Settings";
+                      visible: false;
+
+                      styles [
+                        "pill",
+                        "suggested-action",
+                      ]
+                    }
+
+                    Spinner status_spinner {
+                      halign: center;
+                      visible: false;
+                      width-request: 32;
+                      height-request: 32;
+                    }
+
+                    Button status_alt_button {
+                      halign: center;
+                      label: "Use my own developer token…";
+                      visible: false;
+
+                      styles [
+                        "flat",
+                      ]
+                    }
                   };
                 };
               }
@@ -441,7 +464,12 @@ Adw.ApplicationWindow window {
                 child: Adw.PreferencesPage {
                   Adw.PreferencesGroup {
                     title: "Apple Music developer token";
-                    description: "Apple's API needs a MusicKit developer token. Paste one, or sign your own from an Apple Developer MusicKit key (.p8). Changes restart the playback engine.";
+                    description: "Apple's API needs a MusicKit developer token. By default amlite uses the web player's; or paste your own, or sign one from an Apple Developer MusicKit key (.p8). Changes restart the playback engine.";
+
+                    Adw.SwitchRow set_web_token {
+                      title: "Sign in without a developer account";
+                      subtitle: "If no token is set below, signing in fetches the public token the music.apple.com web player uses";
+                    }
 
                     Adw.PasswordEntryRow set_token {
                       title: "Developer token (JWT)";

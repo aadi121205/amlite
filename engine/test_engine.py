@@ -10,6 +10,7 @@ XDG_* dirs, so the user's config and engine profile are never touched.  The
 invalid-token test needs network access to js-cdn.music.apple.com.
 """
 
+import base64
 import json
 import os
 import queue
@@ -535,20 +536,58 @@ def sandbox_env(tmp, config_text=None):
 
 
 def test_real_no_token():
+    """No token configured: engine waits signed-out (no Qt), reports needsToken."""
     tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
     try:
-        e = Engine([], env=sandbox_env(tmp))
+        env = sandbox_env(tmp)
+        cfgdir = os.path.join(env["XDG_CONFIG_HOME"], "amlite")
+        os.makedirs(cfgdir, exist_ok=True)
+        with open(os.path.join(cfgdir, "config.toml"), "w") as f:
+            f.write("[apple]\nallow_web_token = false\n")  # never touch the network in tests
+        e = Engine([], env=env)
         try:
-            err = e.wait_event("error", timeout=20)
-            check(err["fatal"] is True and "no developer token" in err["message"], "fatal no-token: %r" % err)
+            rd = e.wait_event("ready", timeout=20)
+            check(rd.get("needsToken") is True and rd.get("authorized") is False, "needsToken ready: %r" % rd)
+            check(rd.get("webTokenAllowed") is False, "webTokenAllowed honours config")
             r = e.request("api", path="/v1/me/library/songs")
-            check(not r["ok"] and "no developer token" in r["error"], "requests answered with fatal error")
+            check(not r["ok"] and "signed out" in r["error"], "requests rejected while signed out: %r" % r)
+            r = e.request("fetchToken")
+            check(not r["ok"] and "disabled" in r["error"], "fetchToken disabled by config: %r" % r)
             check(not os.path.exists(os.path.join(tmp, "home", ".config", "amlite")), "touched real config")
             e.finish(timeout=10)
         finally:
             e.kill()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_web_token_extract():
+    """Offline: find the web player's token in HTML or in a referenced JS bundle."""
+    sys.path.insert(0, HERE)
+    import importlib
+
+    eng = importlib.import_module("engine")
+
+    def b64(d):
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+
+    good = b64({"alg": "ES256", "kid": "K"}) + "." + b64({"iss": "T", "exp": int(time.time()) + 90 * 86400}) + ".c2lnbmF0dXJlc2lnbmF0dXJlc2ln"
+    expired = b64({"alg": "ES256"}) + "." + b64({"iss": "T", "exp": int(time.time()) - 10}) + ".c2lnbmF0dXJlc2lnbmF0dXJlc2ln"
+    html = '<script type="module" src="/assets/index~abc123.js"></script><meta content="%s">' % expired
+    fetched = []
+
+    other = b64({"typ": "JWT", "alg": "ES256", "kid": "OTHER"}) + "." + b64({"iss": "T", "exp": int(time.time()) + 90 * 86400}) + ".b3RoZXJzaWduYXR1cmVvdGhlcnNpZ24"
+    good = b64({"typ": "JWT", "alg": "ES256", "kid": "K"}) + "." + b64({"iss": "T", "exp": int(time.time()) + 90 * 86400}) + ".c2lnbmF0dXJlc2lnbmF0dXJlc2ln"
+
+    def fetch(path):
+        fetched.append(path)
+        # a decoy JWT first; the real one is the variable passed as developerToken
+        return 'const U_e="%s",$a="%s";n({developerToken:$a,app:x})' % (other, good)
+
+    check(eng.extract_web_token(html, fetch) == good, "token found in bundle")
+    check(fetched == ["/assets/index~abc123.js"], "fetched the index bundle only: %r" % fetched)
+    check(eng.extract_web_token("<p>nothing</p>", fetch) is None, "no token -> None")
+    check(eng.extract_web_token('<x a="%s">' % good, lambda p: "") == good, "inline token")
 
 
 DUMMY_JWT = ("eyJhbGciOiJFUzI1NiIsImtpZCI6IkRVTU1ZS0VZMDAifQ."
@@ -653,7 +692,7 @@ def test_token_signing():
 
 SCRATCH = os.environ.get("AMLITE_TEST_TMP") or None
 
-TESTS = [test_token_signing, test_mock_api, test_mock_auth, test_mock_playback, test_mock_auto_advance,
+TESTS = [test_token_signing, test_web_token_extract, test_mock_api, test_mock_auth, test_mock_playback, test_mock_auto_advance,
          test_mock_protocol_errors, test_mock_eof_exits, test_real_no_token, test_real_invalid_token]
 
 

@@ -295,6 +295,157 @@ def find_widevine(cfg):
     return None
 
 
+WEB_ORIGIN = "https://music.apple.com/"
+WEB_PLAYER_URL = "https://music.apple.com/us/browse"
+_BROWSER_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+               "Chrome/134.0.0.0 Safari/537.36")
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
+# MusicKit.configure({developerToken: someVar, ...}) in the web player's bundle
+_DEVTOKEN_VAR_RE = re.compile(r"developerToken:\s*([A-Za-z_$][\w$]*)")
+_ASSET_RE = re.compile(r"""["'](/assets/index[^"']*?\.js)["']""")
+
+
+def web_token_path():
+    return os.path.join(data_dir(), "webtoken")
+
+
+def _token_valid(tok, min_left=86400):
+    try:
+        h, p = jwt_claims(tok)
+        return bool(h) and h.get("alg") == "ES256" and int(p.get("exp", 0)) - min_left > time.time()
+    except Exception:
+        return False
+
+
+def cached_web_token():
+    try:
+        with open(web_token_path()) as f:
+            tok = f.read().strip()
+    except OSError:
+        return None
+    return tok if _token_valid(tok) else None
+
+
+def forget_web_token():
+    try:
+        os.unlink(web_token_path())
+    except OSError:
+        pass
+
+
+def _pick_token(text):
+    """The JWT the bundle passes to MusicKit as developerToken, else the first valid one."""
+    for m in _DEVTOKEN_VAR_RE.finditer(text):
+        vm = re.search(r"(?<![\w$])" + re.escape(m.group(1)) + r"\s*=\s*[\"'](" + _JWT_RE.pattern + r")[\"']", text)
+        if vm and _token_valid(vm.group(1)):
+            return vm.group(1)
+    for m in _JWT_RE.finditer(text):
+        if _token_valid(m.group(0)):
+            return m.group(0)
+    return None
+
+
+def extract_web_token(html, fetch_asset):
+    """Find the MusicKit developer token the Apple Music web player embeds in its JS bundle.
+    `fetch_asset(path) -> str`.  Pure apart from fetch_asset, so it is unit-testable."""
+    tok = _pick_token(html)
+    if tok:
+        return tok
+    seen = []
+    for m in _ASSET_RE.finditer(html):
+        if m.group(1) not in seen:
+            seen.append(m.group(1))
+    for path in seen[:4]:
+        tok = _pick_token(fetch_asset(path))
+        if tok:
+            return tok
+    return None
+
+
+def fetch_web_token(timeout=20):
+    """Download the web player's public developer token (user-initiated sign-in only)
+    and cache it (0600).  Returns (token, error)."""
+    import urllib.request
+
+    def get(url):
+        req = urllib.request.Request(url, headers={"User-Agent": _BROWSER_UA, "Accept-Language": "en-US"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+
+    try:
+        html = get(WEB_PLAYER_URL)
+        tok = extract_web_token(html, lambda path: get("https://music.apple.com" + path))
+    except Exception as e:
+        return None, "could not reach music.apple.com: %s" % e
+    if not tok:
+        return None, "could not find a developer token on music.apple.com (the web player changed?)"
+    try:
+        os.makedirs(data_dir(), exist_ok=True)
+        fd = os.open(web_token_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(tok + "\n")
+    except Exception as e:
+        elog("warning: cannot cache web token:", e)
+    return tok, None
+
+
+def web_token_allowed(cfg):
+    v = (cfg.get("apple") or {}).get("allow_web_token", True)
+    return v is True or str(v).lower() in ("1", "true", "yes")
+
+
+def resolve_token(cfg):
+    """Returns (token, source, error); source is "config", "key" or "web"."""
+    apple = cfg.get("apple") or {}
+    tok, err = resolve_developer_token(cfg)
+    if tok:
+        return tok, ("config" if str(apple.get("developer_token") or "").strip() else "key"), None
+    if web_token_allowed(cfg):
+        tok = cached_web_token()
+        if tok:
+            return tok, "web", None
+    return None, None, err
+
+
+# --------------------------------------------------------------------------
+# signed-out mode: no developer token yet.  No Qt is loaded; the app shows a
+# "Sign in with Apple" button which sends fetchToken, then restarts the engine.
+# --------------------------------------------------------------------------
+
+
+def run_needs_token(cfg, message):
+    allowed = web_token_allowed(cfg)
+    event("ready", authorized=False, storefront="", version=ENGINE_VERSION, needsToken=True,
+          webTokenAllowed=allowed)
+    q = queue.Queue()
+    start_stdin_thread(q.put, lambda: q.put(None))
+    while True:
+        line = q.get()
+        if line is None:
+            return 0
+        req, err = parse_request(line)
+        if err:
+            event("error", message=err, fatal=False)
+            continue
+        cmd = req["cmd"]
+        if cmd == "quit":
+            respond_ok(req["id"])
+            return 0
+        if cmd == "fetchToken":
+            if not allowed:
+                respond_err(req["id"], "web token fetching is disabled ([apple].allow_web_token = false)")
+                continue
+            tok, ferr = fetch_web_token()
+            if tok:
+                respond_ok(req["id"], {"restart": True})
+            else:
+                respond_err(req["id"], ferr)
+        elif cmd in ("authorize",):
+            respond_err(req["id"], "no developer token yet: " + message)
+        else:
+            respond_err(req["id"], "signed out (no developer token)")
+
+
 # --------------------------------------------------------------------------
 # failed / degraded mode: no Qt, answers every request with the fatal error
 # --------------------------------------------------------------------------
@@ -603,33 +754,164 @@ def build_page_html(token, storefront, qwebchannel_js):
     )
 
 
-def run_real(cfg, token):
-    apple = cfg.get("apple") or {}
-    origin = str(apple.get("origin") or DEFAULT_ORIGIN).strip() or DEFAULT_ORIGIN
-    storefront = str(apple.get("storefront") or "").strip()
+# `engine.py --probe-media`: same flags/env/profile as the real engine, but the
+# page only checks Widevine (MediaKeys + a CDM-generated license request) and
+# MSE AAC, prints one JSON line and exits. AMLITE_PROBE_AAC=<fragmented mp4>
+# additionally plays that file through MSE and checks that time advances.
+PROBE_JS = r"""
+(async function () {
+const CFG = window.__AMLITE_CFG || {};
+const r = {secure: window.isSecureContext};
+const AAC = 'audio/mp4; codecs="mp4a.40.2"';
+function done() {
+  new QWebChannel(qt.webChannelTransport, (ch) => ch.objects.bridge.post(
+    JSON.stringify({internal: 'probe', result: r})));
+}
+function timeout(ms, what) { return new Promise((_, rej) => setTimeout(() => rej(new Error(what + ' timed out')), ms)); }
+try {
+  r.mseAac = MediaSource.isTypeSupported(AAC);
+  const acc = await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+    initDataTypes: ['cenc'], audioCapabilities: [{contentType: AAC}],
+    persistentState: 'optional', distinctiveIdentifier: 'optional'}]);
+  const keys = await acc.createMediaKeys();
+  r.mediaKeys = true;
+  // Widevine PSSH box (system id edef8ba9-...) carrying one 16-byte key id
+  const sys = [0xed,0xef,0x8b,0xa9,0x79,0xd6,0x4a,0xce,0xa3,0xc8,0x27,0xdc,0xd5,0x1d,0x21,0xed];
+  const data = [0x12, 16].concat(Array.from({length: 16}, (_, i) => i + 1));
+  const size = 32 + data.length;
+  const box = new Uint8Array([0,0,0,size, 0x70,0x73,0x73,0x68, 0,0,0,0].concat(sys, [0,0,0,data.length], data));
+  const sess = keys.createSession('temporary');
+  const msg = new Promise((res) => sess.addEventListener('message', (e) => res(e.message.byteLength)));
+  await sess.generateRequest('cenc', box);
+  r.licenseRequestBytes = await Promise.race([msg, timeout(15000, 'license request')]);
+  r.widevine = r.licenseRequestBytes > 0;
+} catch (e) { r.error = String(e && e.message || e); }
+if (CFG.aac) {
+  try {
+    const bytes = Uint8Array.from(atob(CFG.aac), (c) => c.charCodeAt(0));
+    const a = new Audio();
+    const ms = new MediaSource();
+    a.src = URL.createObjectURL(ms);
+    await new Promise((res) => ms.addEventListener('sourceopen', res, {once: true}));
+    const sb = ms.addSourceBuffer(AAC);
+    await new Promise((res, rej) => { sb.onupdateend = res; sb.onerror = rej; sb.appendBuffer(bytes); });
+    ms.endOfStream();
+    await a.play();
+    await Promise.race([new Promise((res) => {
+      const t = setInterval(() => { if (a.currentTime > 1) { clearInterval(t); res(); } }, 100); }),
+      timeout(10000, 'AAC playback')]);
+    r.aacPlayback = a.currentTime;
+  } catch (e) { r.aacError = String(e && e.message || e); }
+}
+done();
+})();
+"""
 
-    widevine = find_widevine(cfg)
-    flags = [
-        "--autoplay-policy=no-user-gesture-required",
-        "--disable-background-timer-throttling",
-        "--disable-renderer-backgrounding",
-        "--disable-backgrounding-occluded-windows",
-        "--disable-spell-checking",
-    ]
-    if not os.environ.get("AMLITE_ENGINE_GPU"):
+
+def build_probe_html(qwebchannel_js):
+    cfg = {}
+    aac = os.environ.get("AMLITE_PROBE_AAC")
+    if aac:
+        with open(aac, "rb") as f:
+            cfg["aac"] = base64.b64encode(f.read()).decode("ascii")
+    return (
+        '<!DOCTYPE html><html><head><meta charset="utf-8"><title>amlite probe</title>\n'
+        "<script>" + qwebchannel_js + "</script>\n"
+        "<script>window.__AMLITE_CFG = " + json.dumps(cfg) + ";</script>\n"
+        "<script>" + PROBE_JS + "</script>\n"
+        "</head><body></body></html>"
+    )
+
+
+# Chromium switches for the engine. Memory notes (PSS, measured with a loaded
+# MusicKit page): see docs/ARCHITECTURE.md "Engine memory".
+_BASE_FLAGS = [
+    "--autoplay-policy=no-user-gesture-required",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-spell-checking",
+]
+_LEAN_FLAGS = [
+    # Renderer, network and audio services run as threads of this process instead of
+    # zygote + renderer + utility processes (-25 MB PSS: one copy of the touched
+    # WebEngineCore pages and allocator/V8 overhead instead of three). Widevine
+    # (MediaKeys + license request) and MSE AAC verified with --probe-media.
+    # Trade-offs: a renderer crash takes the whole engine down (the Rust side
+    # restarts it), no renderer sandbox (page only runs Apple's MusicKit/sign-in),
+    # and PAC proxy scripts are unsupported (fixed/system proxies still work).
+    "--single-process",
+]
+
+
+def engine_flags(widevine, gpu=False):
+    flags = list(_BASE_FLAGS) + list(_LEAN_FLAGS)
+    if not gpu:
         flags.append("--disable-gpu")
     if widevine:
         flags.insert(0, "--widevine-path=" + widevine)
-    existing = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
-    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(([existing] if existing else []) + flags)
-    if not (
-        os.environ.get("QT_QPA_PLATFORM")
-        or os.environ.get("DISPLAY")
-        or os.environ.get("WAYLAND_DISPLAY")
-    ):
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    return flags
+
+
+# Environment for the Qt side. With a display present (needed for the login
+# popup) Qt would otherwise probe GL/EGL and every Vulkan ICD and load the GTK3
+# platform theme, ~60 MB of driver/LLVM/GTK pages for a process that never
+# renders anything on the GPU (Chromium runs with --disable-gpu).
+_LEAN_ENV = {
+    "QT_QUICK_BACKEND": "software",               # popup composited in software
+    "QT_WAYLAND_CLIENT_BUFFER_INTEGRATION": "none",  # wl_shm buffers, no EGL
+    "VK_ICD_FILENAMES": "/nonexistent/amlite.json",  # Qt probes Vulkan otherwise
+    "VK_DRIVER_FILES": "/nonexistent/amlite.json",
+    "QT_QPA_PLATFORMTHEME": "gnome",              # built-in theme, no libgtk-3
+}
+
+
+_malloc_trim = None
+
+
+def _malloc_tune():
+    """glibc: at most 2 malloc arenas (Chromium has dozens of threads, each would
+    get its own 64 MB arena) and a periodic malloc_trim (see run_real): -10 MB."""
+    global _malloc_trim
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(-8, 2)  # M_ARENA_MAX
+        _malloc_trim = libc.malloc_trim
+        _malloc_trim.argtypes = [ctypes.c_size_t]
+    except (OSError, AttributeError):  # not glibc
+        _malloc_trim = None
+
+
+def setup_engine_env(cfg, environ=None):
+    """Put Chromium flags + Qt env into `environ`; must run before Qt is imported.
+    Returns the Widevine path (or None)."""
+    env = os.environ if environ is None else environ
+    widevine = find_widevine(cfg)
+    gpu = bool(env.get("AMLITE_ENGINE_GPU"))
+    flags = engine_flags(widevine, gpu)
+    existing = env.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
+    env["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(([existing] if existing else []) + flags)
+    if not gpu:
+        env.update(_LEAN_ENV)  # override the desktop's choices (e.g. a KDE/qt6ct theme)
+    if not (env.get("QT_QPA_PLATFORM") or env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
+        env["QT_QPA_PLATFORM"] = "offscreen"
+    return widevine
+
+
+def run_real(cfg, token, probe=False, source="config"):
+    apple = cfg.get("apple") or {}
+    origin = str(apple.get("origin") or DEFAULT_ORIGIN).strip() or DEFAULT_ORIGIN
+    if source == "web":
+        # The web player's token is only accepted from Apple's own origin.
+        origin = WEB_ORIGIN
+    storefront = str(apple.get("storefront") or "").strip()
+
+    widevine = setup_engine_env(cfg)
     dlog("chromium flags:", os.environ["QTWEBENGINE_CHROMIUM_FLAGS"])
 
+    _malloc_tune()
     # Qt imports only after the Chromium flags are in the environment.
     from PySide6.QtCore import QCoreApplication, QFile, QIODevice, QObject, Qt, QTimer, QUrl, Signal, Slot
     from PySide6.QtWebChannel import QWebChannel
@@ -666,6 +948,10 @@ def run_real(cfg, token):
     st.setAttribute(A.ScrollAnimatorEnabled, False)
     st.setAttribute(A.JavascriptCanAccessClipboard, False)
     st.setAttribute(A.ErrorPageEnabled, False)
+    for attr in ("WebGLEnabled", "Accelerated2dCanvasEnabled", "PdfViewerEnabled",
+                 "AutoLoadIconsForPage", "TouchIconsEnabled", "DnsPrefetchEnabled"):
+        if hasattr(A, attr):
+            st.setAttribute(getattr(A, attr), False)
 
     qf = QFile(":/qtwebchannel/qwebchannel.js")
     if not qf.open(QIODevice.OpenModeFlag.ReadOnly):
@@ -687,6 +973,12 @@ def run_real(cfg, token):
             return
         S.fatal = msg
         elog("fatal:", msg)
+        if source == "web" and "developer token" in msg:
+            # Apple rotated the web player's token: drop it so the next sign-in fetches a fresh one.
+            forget_web_token()
+            event("error", message="Apple Music sign-in expired, please sign in again",
+                  fatal=True, code="token_rejected")
+            return
         event("error", message=msg, fatal=True)
         pend, S.pending = S.pending, []
         for r in pend:
@@ -728,6 +1020,8 @@ def run_real(cfg, token):
         view.setWindowTitle("Sign in to Apple Music — amlite")
         view.resize(500, 720)
         pg.windowCloseRequested.connect(view.close)
+        pg.loadFinished.connect(lambda ok, pg=pg: event(
+            "log", message="login page %s: %s" % ("loaded" if ok else "failed", pg.url().host())))
         S.popups.append(view)
         view.show()
         view.raise_()
@@ -758,6 +1052,9 @@ def run_real(cfg, token):
                     forward(r)
             elif internal == "fatal":
                 set_fatal(obj.get("message") or "engine failure")
+            elif internal == "probe":
+                send(obj.get("result"))
+                do_quit()
             elif internal == "authDone":
                 QTimer.singleShot(300, close_popups)
             elif internal is None:
@@ -819,8 +1116,17 @@ def run_real(cfg, token):
     tick = QTimer()
     tick.timeout.connect(lambda: None)  # let Python run signal handlers
     tick.start(300)
+    trim = QTimer()
+    if _malloc_trim is not None:
+        # give freed heap pages back to the kernel (glibc keeps them otherwise)
+        trim.timeout.connect(lambda: _malloc_trim(0))
+        trim.start(30000)
 
-    page.setHtml(build_page_html(token, storefront, qwc_js), QUrl(origin))
+    if probe:
+        page.setHtml(build_probe_html(qwc_js), QUrl(origin))
+        QTimer.singleShot(60000, lambda: (send({"error": "probe timed out"}), do_quit()))
+    else:
+        page.setHtml(build_page_html(token, storefront, qwc_js), QUrl(origin))
     rc = app.exec()
 
     # orderly teardown: pages before profile
@@ -1571,6 +1877,30 @@ class MockPlayer:
         return {"position": self.pos, "items": [self.item(s) for s in self.queue]}
 
 
+def run_mock_needs_token():
+    """Mock of run_needs_token: fetchToken succeeds without any network access."""
+    event("ready", authorized=False, storefront="", version="mock-" + ENGINE_VERSION,
+          needsToken=True, webTokenAllowed=True)
+    q = queue.Queue()
+    start_stdin_thread(q.put, lambda: q.put(None))
+    while True:
+        line = q.get()
+        if line is None:
+            return 0
+        req, err = parse_request(line)
+        if err:
+            event("error", message=err, fatal=False)
+            continue
+        if req["cmd"] == "quit":
+            respond_ok(req["id"])
+            return 0
+        if req["cmd"] == "fetchToken":
+            time.sleep(0.3)
+            respond_ok(req["id"], {"restart": True})
+        else:
+            respond_err(req["id"], "signed out (no developer token)")
+
+
 def run_mock(speed, authorized):
     lib = MockLibrary("us")
     player = MockPlayer(lib, speed=speed, authorized=authorized)
@@ -1624,18 +1954,26 @@ def main(argv=None):
     ap.add_argument("--mock", action="store_true", help="fake engine with fake data (no Qt/token)")
     ap.add_argument("--speed", type=float, default=1.0, help="mock: playback time multiplier")
     ap.add_argument("--unauthorized", action="store_true", help="mock: start signed out")
+    ap.add_argument("--no-token", action="store_true",
+                    help="mock: start with no developer token (tests the sign-in flow)")
     ap.add_argument("--config", help="config.toml path (default ~/.config/amlite/config.toml)")
+    ap.add_argument("--probe-media", action="store_true",
+                    help="check Widevine + MSE AAC with the engine's settings, print JSON, exit")
     args = ap.parse_args(argv)
     _setup_stdio()
     if args.mock:
+        if args.no_token:
+            return run_mock_needs_token()
         return run_mock(max(0.01, args.speed), not args.unauthorized)
     cfg, err = load_config(args.config)
     if err:
         return run_failed(err)
-    token, err = resolve_developer_token(cfg)
-    if err:
-        return run_failed(err)
-    return run_real(cfg, token)
+    if args.probe_media:
+        return run_real(cfg, "", probe=True)
+    token, source, err = resolve_token(cfg)
+    if not token:
+        return run_needs_token(cfg, err)
+    return run_real(cfg, token, source=source)
 
 
 if __name__ == "__main__":

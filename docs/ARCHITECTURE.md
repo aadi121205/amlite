@@ -153,8 +153,27 @@ Clarifications of the protocol above (additive, no semantic changes):
 - **State**: MusicKit `stalled` is reported as `waiting`. When the queue runs out, `state` →
   `ended`/`completed` and (mock) `item: null`.
 - **Non-fatal startup error** if no Widevine CDM is found (playback will fail, API still works).
-- Env: `AMLITE_DEBUG=1` (page console → stderr), `AMLITE_ENGINE_GPU=1` (don't pass `--disable-gpu`).
+- Env: `AMLITE_DEBUG=1` (page console → stderr), `AMLITE_ENGINE_GPU=1` (don't pass `--disable-gpu` and don't set the lean Qt env below).
   Paths honour `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME` (HTTP cache → `~/.cache/amlite/engine-cache`, 32 MiB).
+- `python3 -I engine/engine.py --probe-media` runs the real engine setup (same flags, env, profile,
+  origin) on a probe page and prints one JSON line: `mseAac`, `mediaKeys`, `widevine` (CDM produced a
+  license request), and with `AMLITE_PROBE_AAC=<fragmented .mp4>` also `aacPlayback` (MSE AAC played).
+  Run it after touching Chromium flags or Qt env.
+- **Engine memory** (PSS, MusicKit page loaded, headless mutter, 2026-12-10): was ~289 MB over
+  5 processes (browser 179, zygotes 22+15+4, renderer 68); now ~195 MB in one process. Where it went:
+  - Qt env (forced unless `AMLITE_ENGINE_GPU=1`): `QT_QUICK_BACKEND=software`,
+    `QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=none`, `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` → nonexistent
+    (Qt probed every Vulkan ICD → radeon → libLLVM 22 MB; EGL/nvidia/gallium ~25 MB),
+    `QT_QPA_PLATFORMTHEME=gnome` (built-in, no libgtk-3). −65 MB. The login popup still renders (software).
+  - `--single-process`: −25 MB. Widevine + MSE AAC verified. Costs: a renderer crash kills the engine
+    (exit, Rust restarts), no renderer sandbox, PAC proxy scripts unsupported.
+  - glibc `M_ARENA_MAX=2` + `malloc_trim(0)` every 30 s: −10 MB.
+  - No measurable effect (rejected): `--enable-low-end-device-mode`, `--js-flags=--lite-mode` (also disables
+    JIT), `--max-old-space-size` (would crash the whole engine at the cap), `--disable-features=...`,
+    `--disable-extensions/--disable-component-update/--disable-dev-shm-usage`, site-isolation switches,
+    QGuiApplication instead of QApplication (~1 MB). Not used: `MADV_PAGEOUT` (only swaps anon pages).
+  - Floor: ~140 MB is clean file-backed pages, ~110 MB of it libQt6WebEngineCore code; a blank page in
+    single-process QtWebEngine is already ~180 MB, so <120 MB isn't reachable with QtWebEngine.
 - stdout is a private dup of fd 1; fd 1 itself is redirected to stderr so native libraries can't corrupt the stream.
 
 Mock mode: deterministic fake catalog (7 artists, 14 albums, ~110 songs; catalog ids `16…` artists,
@@ -165,3 +184,25 @@ uses (search, library songs/albums/playlists(+tracks), catalog albums (with trac
 playlists, lyrics TTML, recent played, heavy rotation, similar artists, top songs, recommendations,
 `/v1/me/storefront`); anything else → `ok:false "404 ..."`. `/v1/me/*` → `401` while signed out.
 Time advances in real time × `--speed`; repeat/shuffle/autoplay/playNext/playLater behave like MusicKit.
+
+## Sign-in & developer token sources (2026-12-10)
+
+Token resolution order (engine `resolve_token`): `[apple].developer_token` → signed from
+`team_id`/`key_id`/`private_key_path` → cached web-player token (`~/.local/share/amlite/webtoken`, 0600)
+if `[apple].allow_web_token` (default true).
+
+- No token → engine starts in **signed-out mode** (no Qt loaded) and emits
+  `{"event":"ready","authorized":false,"needsToken":true,"webTokenAllowed":bool}`.
+  Only `fetchToken` and `quit` do anything; other requests answer `ok:false "signed out …"`.
+- `fetchToken` (user clicked "Sign in with Apple"): downloads the music.apple.com web player,
+  takes the JWT its bundle passes to `MusicKit.configure({developerToken})`, caches it, answers
+  `{"restart":true}`. The app then restarts the engine.
+- With a web token the page is loaded under `https://music.apple.com/` (the token carries
+  `root_https_origin: ["apple.com"]`); the configured `origin` is used for own tokens only.
+- If Apple rejects a web token (rotated/expired) the engine deletes the cache and emits
+  `{"event":"error","fatal":true,"code":"token_rejected"}`; the app shows the sign-in page again.
+- The app's sign-in state machine (`ui.rs` `authorize`/`continue_signin`) survives engine restarts:
+  fetchToken → restart → `authorize` (Apple's own sign-in window at idmsa.apple.com) → signed in.
+
+Verified live (sandboxed config): token fetched, real catalog search returned results, the login
+popup loads idmsa.apple.com. Completing an Apple ID sign-in needs the user.

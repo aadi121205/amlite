@@ -75,3 +75,22 @@ pub fn run(app: Rc<App>, dir: PathBuf) {
         }
     });
 }
+
+/// Sign-in flow with the mock engine started as `--no-token`:
+/// sign-in page → fetch token → engine restart → Apple sign-in → signed in.
+pub fn run_signin(app: Rc<App>, dir: PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    glib::spawn_future_local(async move {
+        wait(2500).await;
+        shot(&app, &dir, "s1-signin-page");
+        app.authorize();
+        wait(150).await;
+        shot(&app, &dir, "s2-connecting");
+        wait(3500).await;
+        eprintln!("[tour] after sign-in: page = {:?}", app.ui_page());
+        shot(&app, &dir, "s3-signed-in");
+        if let Some(a) = app.ui.window.application() {
+            a.quit();
+        }
+    });
+}

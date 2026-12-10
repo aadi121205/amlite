@@ -15,6 +15,7 @@ pub const DEFAULT_CONFIG_TOML: &str = r#"# amlite configuration
 # Shared by the GTK app and the playback engine. Missing keys use defaults.
 
 [apple]
+allow_web_token = true         # no token below? sign-in fetches the music.apple.com web player's
 developer_token = ""           # option A: paste a MusicKit developer token (JWT)
 team_id = ""                   # option B: sign our own token from an Apple Developer key
 key_id = ""
@@ -59,6 +60,8 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppleConfig {
+    /// When no token is configured, let sign-in fetch the web player's public token.
+    pub allow_web_token: bool,
     pub developer_token: String,
     pub team_id: String,
     pub key_id: String,
@@ -70,6 +73,7 @@ pub struct AppleConfig {
 impl Default for AppleConfig {
     fn default() -> Self {
         AppleConfig {
+            allow_web_token: true,
             developer_token: String::new(),
             team_id: String::new(),
             key_id: String::new(),
