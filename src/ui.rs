@@ -1,0 +1,1316 @@
+//! Main window: wires the Blueprint UI to the engine, lyrics, history, MPRIS and integrations.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::{gio, glib};
+use serde_json::{json, Value};
+
+use amlite::config::Config;
+use amlite::history::History;
+use amlite::lyrics::{self, Lyrics};
+use amlite::model::TrackInfo;
+
+use crate::art;
+use crate::engine::Engine;
+use crate::integrations::{Integrations, IntegMsg};
+
+/// What the "list" page is currently showing, so Play/Shuffle/row activation know what to queue.
+#[derive(Default, Clone)]
+struct ListCtx {
+    /// "album" | "playlist" | "songs"
+    kind: String,
+    /// container id for album/playlist
+    id: String,
+    tracks: Vec<TrackInfo>,
+    next: Option<String>,
+}
+
+pub struct Ui {
+    pub window: adw::ApplicationWindow,
+    toasts: adw::ToastOverlay,
+    split: adw::NavigationSplitView,
+    sidebar_list: gtk::ListBox,
+    content_page: adw::NavigationPage,
+    back_button: gtk::Button,
+    account_button: gtk::Button,
+    stack: gtk::Stack,
+    status_page: adw::StatusPage,
+    status_button: gtk::Button,
+    search_entry: gtk::SearchEntry,
+    search_results: gtk::Box,
+    list_scroll: gtk::ScrolledWindow,
+    list_art: gtk::Picture,
+    list_title: gtk::Label,
+    list_subtitle: gtk::Label,
+    list_play: gtk::Button,
+    list_shuffle: gtk::Button,
+    list_tracks: gtk::ListBox,
+    list_more: gtk::Button,
+    grid_title: gtk::Label,
+    grid_flow: gtk::FlowBox,
+    grid_more: gtk::Button,
+    queue_mode_label: gtk::Label,
+    queue_list: gtk::ListBox,
+    lyrics_scroll: gtk::ScrolledWindow,
+    lyrics_box: gtk::Box,
+    now_art: gtk::Picture,
+    now_title: gtk::Label,
+    now_artist: gtk::Label,
+    shuffle_button: gtk::ToggleButton,
+    prev_button: gtk::Button,
+    play_button: gtk::Button,
+    next_button: gtk::Button,
+    repeat_button: gtk::Button,
+    pos_label: gtk::Label,
+    seek_scale: gtk::Scale,
+    seek_adj: gtk::Adjustment,
+    dur_label: gtk::Label,
+    autoplay_dropdown: gtk::DropDown,
+    volume_adj: gtk::Adjustment,
+    // settings
+    set_token: adw::PasswordEntryRow,
+    set_team: adw::EntryRow,
+    set_key_id: adw::EntryRow,
+    set_p8: adw::EntryRow,
+    set_origin: adw::EntryRow,
+    set_autoplay: adw::ComboRow,
+    set_discord: adw::SwitchRow,
+    set_discord_id: adw::EntryRow,
+    set_lastfm: adw::SwitchRow,
+    set_lastfm_key: adw::EntryRow,
+    set_lastfm_secret: adw::PasswordEntryRow,
+    set_lastfm_user: adw::EntryRow,
+    set_lastfm_pass: adw::PasswordEntryRow,
+    set_save: gtk::Button,
+}
+
+pub struct App {
+    pub ui: Ui,
+    pub engine: Rc<Engine>,
+    pub cfg: RefCell<Config>,
+    pub mock: bool,
+    pub history: RefCell<History>,
+    integ: Integrations,
+    pub mpris: RefCell<Option<amlite::mpris::Mpris>>,
+
+    authorized: Cell<bool>,
+    pub storefront: RefCell<String>,
+    pub current: RefCell<Option<TrackInfo>>,
+    playing: Cell<bool>,
+    position: Cell<f64>,
+    duration: Cell<f64>,
+    pub queue_pos: Cell<i64>,
+    pub queue_len: Cell<i64>,
+    repeat: Cell<u8>,
+    // scrobble / history accounting for the current track
+    played_secs: Cell<f64>,
+    started_unix: Cell<u64>,
+    scrobbled: Cell<bool>,
+    // lyrics
+    lyrics: RefCell<Option<Lyrics>>,
+    lyric_labels: RefCell<Vec<gtk::Label>>,
+    cur_line: Cell<Option<usize>>,
+    // navigation
+    list_ctx: RefCell<ListCtx>,
+    grid_next: RefCell<Option<(String, String)>>, // (next path, kind)
+    nav_back: RefCell<Vec<String>>,
+    search_gen: Cell<u64>,
+    pub mix_busy: Cell<bool>,
+}
+
+pub fn fmt_time(secs: f64) -> String {
+    let s = if secs.is_finite() && secs > 0.0 { secs as u64 } else { 0 };
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Split an API `next` link like "/v1/me/library/songs?offset=100" into (path, params).
+pub fn split_next(next: &str) -> (String, Value) {
+    let (path, q) = next.split_once('?').unwrap_or((next, ""));
+    let mut params = serde_json::Map::new();
+    for pair in q.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let v = glib::Uri::unescape_string(v, None::<&str>).map(|s| s.to_string()).unwrap_or(v.into());
+        params.insert(k.to_string(), json!(v));
+    }
+    (path.to_string(), Value::Object(params))
+}
+
+fn clear_box(b: &gtk::Box) {
+    while let Some(c) = b.first_child() {
+        b.remove(&c);
+    }
+}
+
+fn autoplay_index(mode: &str) -> u32 {
+    match mode {
+        "off" => 0,
+        "apple" => 1,
+        _ => 2,
+    }
+}
+
+fn autoplay_name(i: u32) -> &'static str {
+    match i {
+        0 => "off",
+        1 => "apple",
+        _ => "mix",
+    }
+}
+
+impl App {
+    pub fn new(app: &adw::Application, mock: bool) -> Rc<App> {
+        let b = gtk::Builder::from_resource("/io/github/amlite/window.ui");
+        macro_rules! o {
+            ($id:literal) => {
+                b.object($id).expect(concat!("missing ui object ", $id))
+            };
+        }
+        let ui = Ui {
+            window: o!("window"),
+            toasts: o!("toasts"),
+            split: o!("split"),
+            sidebar_list: o!("sidebar_list"),
+            content_page: o!("content_page"),
+            back_button: o!("back_button"),
+            account_button: o!("account_button"),
+            stack: o!("stack"),
+            status_page: o!("status_page"),
+            status_button: o!("status_button"),
+            search_entry: o!("search_entry"),
+            search_results: o!("search_results"),
+            list_scroll: o!("list_scroll"),
+            list_art: o!("list_art"),
+            list_title: o!("list_title"),
+            list_subtitle: o!("list_subtitle"),
+            list_play: o!("list_play"),
+            list_shuffle: o!("list_shuffle"),
+            list_tracks: o!("list_tracks"),
+            list_more: o!("list_more"),
+            grid_title: o!("grid_title"),
+            grid_flow: o!("grid_flow"),
+            grid_more: o!("grid_more"),
+            queue_mode_label: o!("queue_mode_label"),
+            queue_list: o!("queue_list"),
+            lyrics_scroll: o!("lyrics_scroll"),
+            lyrics_box: o!("lyrics_box"),
+            now_art: o!("now_art"),
+            now_title: o!("now_title"),
+            now_artist: o!("now_artist"),
+            shuffle_button: o!("shuffle_button"),
+            prev_button: o!("prev_button"),
+            play_button: o!("play_button"),
+            next_button: o!("next_button"),
+            repeat_button: o!("repeat_button"),
+            pos_label: o!("pos_label"),
+            seek_scale: o!("seek_scale"),
+            seek_adj: o!("seek_adj"),
+            dur_label: o!("dur_label"),
+            autoplay_dropdown: o!("autoplay_dropdown"),
+            volume_adj: o!("volume_adj"),
+            set_token: o!("set_token"),
+            set_team: o!("set_team"),
+            set_key_id: o!("set_key_id"),
+            set_p8: o!("set_p8"),
+            set_origin: o!("set_origin"),
+            set_autoplay: o!("set_autoplay"),
+            set_discord: o!("set_discord"),
+            set_discord_id: o!("set_discord_id"),
+            set_lastfm: o!("set_lastfm"),
+            set_lastfm_key: o!("set_lastfm_key"),
+            set_lastfm_secret: o!("set_lastfm_secret"),
+            set_lastfm_user: o!("set_lastfm_user"),
+            set_lastfm_pass: o!("set_lastfm_pass"),
+            set_save: o!("set_save"),
+        };
+        ui.window.set_application(Some(app));
+
+        let cfg = Config::load();
+        let (engine, events) = Engine::new();
+        let integ = Integrations::spawn(&cfg);
+        let this = Rc::new(App {
+            ui,
+            engine,
+            cfg: RefCell::new(cfg),
+            mock,
+            history: RefCell::new(History::load()),
+            integ,
+            mpris: RefCell::new(None),
+            authorized: Cell::new(false),
+            storefront: RefCell::new(String::new()),
+            current: RefCell::new(None),
+            playing: Cell::new(false),
+            position: Cell::new(0.0),
+            duration: Cell::new(0.0),
+            queue_pos: Cell::new(-1),
+            queue_len: Cell::new(0),
+            repeat: Cell::new(0),
+            played_secs: Cell::new(0.0),
+            started_unix: Cell::new(0),
+            scrobbled: Cell::new(false),
+            lyrics: RefCell::new(None),
+            lyric_labels: RefCell::new(Vec::new()),
+            cur_line: Cell::new(None),
+            list_ctx: RefCell::new(ListCtx::default()),
+            grid_next: RefCell::new(None),
+            nav_back: RefCell::new(Vec::new()),
+            search_gen: Cell::new(0),
+            mix_busy: Cell::new(false),
+        });
+
+        this.connect_signals(app);
+        this.load_settings_into_form();
+
+        // Event pump from engine.
+        let t = this.clone();
+        glib::spawn_future_local(async move {
+            while let Ok(ev) = events.recv().await {
+                t.handle_event(ev);
+            }
+        });
+
+        this.start_mpris();
+        this.start_engine();
+        this.ui.window.present();
+        this
+    }
+
+    pub fn toast(&self, msg: &str) {
+        self.ui.toasts.add_toast(adw::Toast::new(msg));
+    }
+
+    pub fn start_engine(self: &Rc<Self>) {
+        self.show_status("Starting…", "Launching the playback engine", false);
+        let python = self.cfg.borrow().engine.python.clone();
+        self.engine.start(if python.is_empty() { "python3" } else { &python }, self.mock);
+    }
+
+    fn show_status(&self, title: &str, desc: &str, settings_button: bool) {
+        self.ui.status_page.set_title(title);
+        self.ui.status_page.set_description(Some(desc));
+        self.ui.status_button.set_visible(settings_button);
+        self.ui.stack.set_visible_child_name("status");
+    }
+
+    // ───────────────────────────── signals ─────────────────────────────
+
+    fn connect_signals(self: &Rc<Self>, app: &adw::Application) {
+        let ui = &self.ui;
+
+        // App actions
+        let add_action = |name: &str, f: Box<dyn Fn()>| {
+            let a = gio::SimpleAction::new(name, None);
+            a.connect_activate(move |_, _| f());
+            app.add_action(&a);
+        };
+        let t = self.clone();
+        add_action("signout", Box::new(move || {
+            let t2 = t.clone();
+            glib::spawn_future_local(async move {
+                let _ = t2.engine.request(json!({"cmd": "unauthorize"})).await;
+                t2.set_authorized(false);
+            });
+        }));
+        let t = self.clone();
+        add_action("restart-engine", Box::new(move || t.start_engine()));
+        let t = self.clone();
+        add_action("about", Box::new(move || {
+            adw::AboutDialog::builder()
+                .application_name("amlite")
+                .application_icon("audio-x-generic")
+                .version(env!("CARGO_PKG_VERSION"))
+                .comments("A lightweight Apple Music client. Native GTK UI with a hidden, windowless playback engine.")
+                .license_type(gtk::License::Gpl30)
+                .build()
+                .present(Some(&t.ui.window));
+        }));
+        let a = app.clone();
+        add_action("quit", Box::new(move || a.quit()));
+        app.set_accels_for_action("app.quit", &["<Control>q"]);
+
+        // Sidebar navigation
+        let t = self.clone();
+        ui.sidebar_list.connect_row_activated(move |_, row| {
+            t.nav_back.borrow_mut().clear();
+            t.navigate(row.widget_name().as_str());
+            t.ui.split.set_show_content(true);
+        });
+        let t = self.clone();
+        ui.back_button.connect_clicked(move |_| {
+            let prev = t.nav_back.borrow_mut().pop();
+            if let Some(p) = prev {
+                t.ui.stack.set_visible_child_name(&p);
+            }
+            t.ui.back_button.set_visible(!t.nav_back.borrow().is_empty());
+        });
+
+        let t = self.clone();
+        ui.account_button.connect_clicked(move |_| t.authorize());
+        let t = self.clone();
+        ui.status_button.connect_clicked(move |_| {
+            if t.ui.status_button.label().as_deref() == Some("Sign in") {
+                t.authorize();
+            } else {
+                t.navigate("settings");
+            }
+        });
+
+        // Search
+        let t = self.clone();
+        ui.search_entry.connect_search_changed(move |e| {
+            let q = e.text().to_string();
+            if q.trim().chars().count() >= 2 {
+                t.search(q);
+            }
+        });
+
+        // List page
+        let t = self.clone();
+        ui.list_play.connect_clicked(move |_| t.play_list_ctx(0, false));
+        let t = self.clone();
+        ui.list_shuffle.connect_clicked(move |_| t.play_list_ctx(0, true));
+        let t = self.clone();
+        ui.list_more.connect_clicked(move |_| t.list_load_more());
+        let t = self.clone();
+        ui.grid_more.connect_clicked(move |_| t.grid_load_more());
+
+        // Transport
+        let e = self.engine.clone();
+        ui.play_button.connect_clicked(move |_| e.send(json!({"cmd": "toggle"})));
+        let e = self.engine.clone();
+        ui.next_button.connect_clicked(move |_| e.send(json!({"cmd": "next"})));
+        let e = self.engine.clone();
+        ui.prev_button.connect_clicked(move |_| e.send(json!({"cmd": "previous"})));
+        let e = self.engine.clone();
+        ui.shuffle_button.connect_toggled(move |b| e.send(json!({"cmd": "setShuffle", "on": b.is_active()})));
+        let t = self.clone();
+        ui.repeat_button.connect_clicked(move |b| {
+            let m = (t.repeat.get() + 1) % 3;
+            t.repeat.set(m);
+            let (icon, tip) = match m {
+                1 => ("media-playlist-repeat-song-symbolic", "Repeat: one"),
+                2 => ("media-playlist-repeat-symbolic", "Repeat: all"),
+                _ => ("media-playlist-repeat-symbolic", "Repeat: off"),
+            };
+            b.set_icon_name(icon);
+            b.set_tooltip_text(Some(tip));
+            b.set_opacity(if m == 0 { 0.5 } else { 1.0 });
+            t.engine.send(json!({"cmd": "setRepeat", "mode": m}));
+        });
+        let e = self.engine.clone();
+        ui.seek_scale.connect_change_value(move |_, _, v| {
+            e.send(json!({"cmd": "seek", "position": v}));
+            glib::Propagation::Proceed
+        });
+        let e = self.engine.clone();
+        ui.volume_adj.connect_value_changed(move |a| e.send(json!({"cmd": "volume", "value": a.value()})));
+
+        // Autoplay mode (player bar dropdown + settings combo stay in sync)
+        let t = self.clone();
+        ui.autoplay_dropdown.connect_selected_notify(move |d| t.set_autoplay_mode(d.selected()));
+
+        // Settings
+        let t = self.clone();
+        ui.set_save.connect_clicked(move |_| t.save_settings());
+    }
+
+    fn set_autoplay_mode(self: &Rc<Self>, idx: u32) {
+        let name = autoplay_name(idx);
+        {
+            let mut c = self.cfg.borrow_mut();
+            if c.playback.autoplay == name {
+                return;
+            }
+            c.playback.autoplay = name.to_string();
+            let _ = c.save();
+        }
+        if self.ui.autoplay_dropdown.selected() != idx {
+            self.ui.autoplay_dropdown.set_selected(idx);
+        }
+        if self.ui.set_autoplay.selected() != idx {
+            self.ui.set_autoplay.set_selected(idx);
+        }
+        self.apply_autoplay();
+    }
+
+    fn apply_autoplay(self: &Rc<Self>) {
+        let mode = self.cfg.borrow().playback.autoplay.clone();
+        self.engine.send(json!({"cmd": "setAutoplay", "on": mode == "apple"}));
+        self.ui.queue_mode_label.set_label(match mode.as_str() {
+            "apple" => "Autoplay: Apple Music station continues after the queue",
+            "mix" => "Autoplay: amlite Mix picks the next songs from your taste and similar artists",
+            _ => "Autoplay off",
+        });
+        if mode == "mix" {
+            crate::autoplay::maybe_fill(self);
+        }
+    }
+
+    fn authorize(self: &Rc<Self>) {
+        let t = self.clone();
+        glib::spawn_future_local(async move {
+            match t.engine.request(json!({"cmd": "authorize"})).await {
+                Ok(v) => t.set_authorized(v["authorized"].as_bool().unwrap_or(false)),
+                Err(e) => t.toast(&format!("Sign-in failed: {e}")),
+            }
+        });
+    }
+
+    fn set_authorized(self: &Rc<Self>, yes: bool) {
+        let changed = self.authorized.get() != yes;
+        self.authorized.set(yes);
+        self.ui.account_button.set_visible(!yes);
+        if yes {
+            if changed || self.ui.stack.visible_child_name().as_deref() == Some("status") {
+                self.navigate("foryou");
+            }
+        } else {
+            self.ui.status_button.set_label("Sign in");
+            self.show_status(
+                "Sign in to Apple Music",
+                "A small Apple sign-in window opens once; amlite remembers you afterwards.",
+                true,
+            );
+        }
+    }
+
+    // ───────────────────────────── engine events ─────────────────────────────
+
+    fn handle_event(self: &Rc<Self>, ev: Value) {
+        let kind = ev["event"].as_str().unwrap_or("");
+        match kind {
+            "ready" => {
+                *self.storefront.borrow_mut() = ev["storefront"].as_str().unwrap_or("us").to_string();
+                self.ui.autoplay_dropdown.set_selected(autoplay_index(&self.cfg.borrow().playback.autoplay));
+                self.apply_autoplay();
+                self.engine.send(json!({"cmd": "volume", "value": self.ui.volume_adj.value()}));
+                self.set_authorized(ev["authorized"].as_bool().unwrap_or(false));
+            }
+            "auth" => self.set_authorized(ev["authorized"].as_bool().unwrap_or(false)),
+            "state" => {
+                let st = ev["state"].as_str().unwrap_or("");
+                let playing = st == "playing";
+                self.playing.set(playing);
+                self.ui.play_button.set_icon_name(if playing {
+                    "media-playback-pause-symbolic"
+                } else {
+                    "media-playback-start-symbolic"
+                });
+                if let Some(m) = self.mpris.borrow().as_ref() {
+                    m.set_playing(playing);
+                }
+                if let Some(t) = self.current.borrow().clone() {
+                    self.integ.send(IntegMsg::State { track: t, position: self.position.get(), playing });
+                }
+            }
+            "time" => self.on_time(ev["position"].as_f64().unwrap_or(0.0), ev["duration"].as_f64().unwrap_or(0.0)),
+            "item" => self.on_item(if ev["item"].is_object() { Some(TrackInfo::from_item(&ev["item"])) } else { None }),
+            "queue" => {
+                self.queue_pos.set(ev["position"].as_i64().unwrap_or(-1));
+                self.queue_len.set(ev["length"].as_i64().unwrap_or(0));
+                if self.ui.stack.visible_child_name().as_deref() == Some("queue") {
+                    self.refresh_queue();
+                }
+                crate::autoplay::maybe_fill(self);
+            }
+            "volume" => {
+                let v = ev["value"].as_f64().unwrap_or(1.0);
+                if (self.ui.volume_adj.value() - v).abs() > 0.01 {
+                    self.ui.volume_adj.set_value(v);
+                }
+                if let Some(m) = self.mpris.borrow().as_ref() {
+                    m.set_volume(v);
+                }
+            }
+            "error" => {
+                let msg = ev["message"].as_str().unwrap_or("error");
+                if ev["fatal"].as_bool().unwrap_or(false) {
+                    self.ui.status_button.set_label("Open Settings");
+                    self.show_status("Can't start playback engine", msg, true);
+                } else {
+                    self.toast(msg);
+                }
+            }
+            "exited" => {
+                if self.ui.stack.visible_child_name().as_deref() != Some("status") {
+                    self.toast("Playback engine stopped — use Menu → Restart engine");
+                }
+            }
+            "log" => eprintln!("[engine] {}", ev["message"].as_str().unwrap_or("")),
+            _ => {}
+        }
+    }
+
+    fn on_time(self: &Rc<Self>, pos: f64, dur: f64) {
+        let last = self.position.get();
+        let delta = pos - last;
+        if self.playing.get() && delta > 0.0 && delta < 2.0 {
+            self.played_secs.set(self.played_secs.get() + delta);
+        }
+        self.position.set(pos);
+        if dur > 0.0 {
+            self.duration.set(dur);
+            if (self.ui.seek_adj.upper() - dur).abs() > 0.5 {
+                self.ui.seek_adj.set_upper(dur);
+            }
+        }
+        self.ui.seek_adj.set_value(pos);
+        self.ui.pos_label.set_label(&fmt_time(pos));
+        self.ui.dur_label.set_label(&fmt_time(self.duration.get()));
+        if let Some(m) = self.mpris.borrow().as_ref() {
+            m.set_position_us((pos * 1e6) as i64);
+            if (delta.abs()) > 3.0 {
+                m.seeked((pos * 1e6) as i64);
+            }
+        }
+        self.update_lyric_line(pos);
+
+        // Last.fm scrobble once the rule is met.
+        if !self.scrobbled.get() {
+            if let Some(t) = self.current.borrow().as_ref() {
+                let d = if dur > 0.0 { dur } else { t.duration_ms as f64 / 1000.0 };
+                if amlite::lastfm::should_scrobble(d, self.played_secs.get()) {
+                    self.scrobbled.set(true);
+                    self.integ.send(IntegMsg::Scrobble(t.clone(), self.started_unix.get()));
+                }
+            }
+        }
+    }
+
+    fn finish_track_accounting(&self) {
+        let Some(prev) = self.current.borrow().clone() else { return };
+        let played = self.played_secs.get();
+        let dur = (prev.duration_ms as f64 / 1000.0).max(self.duration.get());
+        let mut h = self.history.borrow_mut();
+        if played >= 30.0 || (dur > 0.0 && played >= dur * 0.5) {
+            h.record_play(&prev, played, dur > 0.0 && played >= dur * 0.85);
+        } else if played > 0.5 {
+            h.record_skip(&prev, played);
+        }
+        let _ = h.save();
+    }
+
+    fn on_item(self: &Rc<Self>, item: Option<TrackInfo>) {
+        if item.as_ref().map(|t| &t.id) == self.current.borrow().as_ref().map(|t| &t.id) {
+            return;
+        }
+        self.finish_track_accounting();
+        self.played_secs.set(0.0);
+        self.scrobbled.set(false);
+        self.started_unix.set(unix_now());
+        self.position.set(0.0);
+        *self.current.borrow_mut() = item.clone();
+
+        match &item {
+            Some(t) => {
+                self.ui.now_title.set_label(&t.name);
+                self.ui.now_artist.set_label(&if t.album.is_empty() {
+                    t.artist.clone()
+                } else {
+                    format!("{} — {}", t.artist, t.album)
+                });
+                art::load(&self.ui.now_art, &art::sized(&t.artwork_url, 128));
+                self.duration.set(t.duration_ms as f64 / 1000.0);
+                self.ui.seek_adj.set_upper(self.duration.get().max(1.0));
+                self.ui.window.set_title(Some(&format!("{} — {}", t.name, t.artist)));
+                if let Some(m) = self.mpris.borrow().as_ref() {
+                    m.set_track(t, None);
+                }
+                self.integ.send(IntegMsg::Track(t.clone()));
+                self.load_lyrics(t.clone());
+            }
+            None => {
+                self.ui.now_title.set_label("Not playing");
+                self.ui.now_artist.set_label("");
+                art::load(&self.ui.now_art, "");
+                self.ui.window.set_title(Some("amlite"));
+                self.integ.send(IntegMsg::Clear);
+                *self.lyrics.borrow_mut() = None;
+                self.render_lyrics();
+            }
+        }
+        if self.ui.stack.visible_child_name().as_deref() == Some("queue") {
+            self.refresh_queue();
+        }
+    }
+
+    // ───────────────────────────── lyrics ─────────────────────────────
+
+    fn load_lyrics(self: &Rc<Self>, t: TrackInfo) {
+        *self.lyrics.borrow_mut() = None;
+        self.render_lyrics();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let mut found: Option<Lyrics> = None;
+            if !t.id.is_empty() && !t.id.starts_with("i.") {
+                let path = format!("/v1/catalog/{{{{storefrontId}}}}/songs/{}/lyrics", t.id);
+                if let Ok(v) = this.engine.api(&path, json!({})).await {
+                    if let Some(ttml) = v.pointer("/data/0/attributes/ttml").and_then(Value::as_str) {
+                        found = lyrics::parse_ttml(ttml).filter(|l| !l.lines.is_empty());
+                    }
+                }
+            }
+            if found.is_none() {
+                let (a, n, al, d) = (t.artist.clone(), t.name.clone(), t.album.clone(), t.duration_ms / 1000);
+                found = gio::spawn_blocking(move || lyrics::fetch_lrclib(&a, &n, &al, d))
+                    .await
+                    .ok()
+                    .flatten();
+            }
+            // Drop if the track changed meanwhile.
+            if this.current.borrow().as_ref().map(|c| c.id.as_str()) != Some(t.id.as_str()) {
+                return;
+            }
+            *this.lyrics.borrow_mut() = found;
+            this.render_lyrics();
+        });
+    }
+
+    fn render_lyrics(self: &Rc<Self>) {
+        clear_box(&self.ui.lyrics_box);
+        self.lyric_labels.borrow_mut().clear();
+        self.cur_line.set(None);
+        let lyr = self.lyrics.borrow();
+        let Some(l) = lyr.as_ref() else {
+            let lbl = gtk::Label::new(Some(if self.current.borrow().is_some() {
+                "No lyrics for this song"
+            } else {
+                "Nothing playing"
+            }));
+            lbl.add_css_class("dim-label");
+            lbl.add_css_class("title-2");
+            self.ui.lyrics_box.append(&lbl);
+            return;
+        };
+        for line in &l.lines {
+            let lbl = gtk::Label::new(Some(&line.text));
+            lbl.set_wrap(true);
+            lbl.set_xalign(0.0);
+            lbl.add_css_class(if l.synced { "lyric" } else { "unsynced" });
+            if l.synced {
+                let e = self.engine.clone();
+                let start = line.start_ms as f64 / 1000.0;
+                let click = gtk::GestureClick::new();
+                click.connect_released(move |_, _, _, _| e.send(json!({"cmd": "seek", "position": start})));
+                lbl.add_controller(click);
+                lbl.set_cursor_from_name(Some("pointer"));
+            }
+            self.ui.lyrics_box.append(&lbl);
+            self.lyric_labels.borrow_mut().push(lbl);
+        }
+    }
+
+    fn update_lyric_line(&self, pos: f64) {
+        let lyr = self.lyrics.borrow();
+        let Some(l) = lyr.as_ref().filter(|l| l.synced) else { return };
+        let idx = l.line_at((pos * 1000.0) as u64);
+        if idx == self.cur_line.get() {
+            return;
+        }
+        let labels = self.lyric_labels.borrow();
+        if let Some(old) = self.cur_line.get().and_then(|i| labels.get(i)) {
+            old.remove_css_class("current");
+        }
+        self.cur_line.set(idx);
+        let text = idx.and_then(|i| l.lines.get(i)).map(|x| x.text.clone());
+        if let (Some(m), Some(t)) = (self.mpris.borrow().as_ref(), self.current.borrow().as_ref()) {
+            m.set_track(t, text.as_deref());
+        }
+        if let Some(lbl) = idx.and_then(|i| labels.get(i)) {
+            lbl.add_css_class("current");
+            if self.ui.stack.visible_child_name().as_deref() == Some("lyrics") {
+                if let Some(p) = lbl.compute_point(&self.ui.lyrics_box, &gtk::graphene::Point::new(0.0, 0.0)) {
+                    let adj = self.ui.lyrics_scroll.vadjustment();
+                    let target = p.y() as f64 - adj.page_size() * 0.35;
+                    adj.set_value(target.clamp(0.0, (adj.upper() - adj.page_size()).max(0.0)));
+                }
+            }
+        }
+    }
+
+    // ───────────────────────────── navigation ─────────────────────────────
+
+    pub fn navigate(self: &Rc<Self>, page: &str) {
+        self.ui.back_button.set_visible(false);
+        let title = match page {
+            "search" => "Search",
+            "foryou" => "For You",
+            "recent" => "Recently Played",
+            "songs" => "Songs",
+            "albums" => "Albums",
+            "playlists" => "Playlists",
+            "queue" => "Queue",
+            "lyrics" => "Lyrics",
+            "settings" => "Settings",
+            _ => "amlite",
+        };
+        self.ui.content_page.set_title(title);
+        let needs_auth = !matches!(page, "settings" | "lyrics" | "queue");
+        if needs_auth && !self.authorized.get() {
+            self.set_authorized(false);
+            return;
+        }
+        match page {
+            "search" => {
+                self.ui.stack.set_visible_child_name("search");
+                self.ui.search_entry.grab_focus();
+            }
+            "foryou" => self.open_for_you(),
+            "recent" => self.open_songs_list(
+                "Recently Played",
+                "/v1/me/recent/played/tracks",
+                json!({"limit": 30, "types": "songs,library-songs"}),
+            ),
+            "songs" => self.open_songs_list("Songs", "/v1/me/library/songs", json!({"limit": 100})),
+            "albums" => self.open_grid("Albums", "/v1/me/library/albums", json!({"limit": 100}), "albums"),
+            "playlists" => {
+                self.open_grid("Playlists", "/v1/me/library/playlists", json!({"limit": 100}), "playlists")
+            }
+            "queue" => {
+                self.ui.stack.set_visible_child_name("queue");
+                self.refresh_queue();
+            }
+            "lyrics" => {
+                self.ui.stack.set_visible_child_name("lyrics");
+                self.cur_line.set(None);
+                self.update_lyric_line(self.position.get());
+            }
+            "settings" => {
+                self.load_settings_into_form();
+                self.ui.stack.set_visible_child_name("settings");
+            }
+            _ => {}
+        }
+    }
+
+    /// Remember the current page so the back button can return to it.
+    fn push_nav(&self) {
+        if let Some(cur) = self.ui.stack.visible_child_name() {
+            self.nav_back.borrow_mut().push(cur.to_string());
+            self.ui.back_button.set_visible(true);
+        }
+    }
+
+    // ───────────────────────────── rows & cards ─────────────────────────────
+
+    fn track_row(self: &Rc<Self>, t: &TrackInfo, on_activate: impl Fn() + 'static) -> adw::ActionRow {
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(&t.name))
+            .subtitle(glib::markup_escape_text(&if t.album.is_empty() {
+                t.artist.clone()
+            } else {
+                format!("{} · {}", t.artist, t.album)
+            }))
+            .title_lines(1)
+            .subtitle_lines(1)
+            .activatable(true)
+            .build();
+        let pic = gtk::Picture::builder()
+            .width_request(40)
+            .height_request(40)
+            .content_fit(gtk::ContentFit::Cover)
+            .valign(gtk::Align::Center)
+            .css_classes(["art"])
+            .build();
+        art::load(&pic, &art::sized(&t.artwork_url, 80));
+        row.add_prefix(&pic);
+        if t.duration_ms > 0 {
+            let d = gtk::Label::new(Some(&fmt_time(t.duration_ms as f64 / 1000.0)));
+            d.add_css_class("time-label");
+            row.add_suffix(&d);
+        }
+        // Play next / later menu
+        let pop_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let popover = gtk::Popover::builder().child(&pop_box).build();
+        for (label, cmd) in [("Play next", "playNext"), ("Play later", "playLater")] {
+            let b = gtk::Button::with_label(label);
+            b.add_css_class("flat");
+            let (e, id, p) = (self.engine.clone(), t.id.clone(), popover.clone());
+            b.connect_clicked(move |_| {
+                e.send(json!({"cmd": cmd, "ids": [id.clone()]}));
+                p.popdown();
+            });
+            pop_box.append(&b);
+        }
+        let mb = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .popover(&popover)
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        row.add_suffix(&mb);
+        row.connect_activated(move |_| on_activate());
+        row
+    }
+
+    /// Card for an album / playlist / station / artist resource.
+    fn card(self: &Rc<Self>, r: &Value, caption: Option<&str>) -> gtk::Widget {
+        let a = &r["attributes"];
+        let name = a["name"].as_str().unwrap_or("Untitled").to_string();
+        let sub = caption
+            .map(String::from)
+            .or_else(|| a["artistName"].as_str().map(String::from))
+            .or_else(|| a["curatorName"].as_str().map(String::from))
+            .unwrap_or_default();
+        let art_url = a.pointer("/artwork/url").and_then(Value::as_str).unwrap_or("");
+        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let pic = gtk::Picture::builder()
+            .width_request(150)
+            .height_request(150)
+            .content_fit(gtk::ContentFit::Cover)
+            .css_classes(["card-art"])
+            .build();
+        art::load(&pic, &art::sized(art_url, 300));
+        let title = gtk::Label::builder()
+            .label(&name)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(18)
+            .css_classes(["card-title"])
+            .build();
+        let subtitle = gtk::Label::builder()
+            .label(&sub)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(18)
+            .css_classes(["track-sub"])
+            .build();
+        vbox.append(&pic);
+        vbox.append(&title);
+        vbox.append(&subtitle);
+        let btn = gtk::Button::builder().child(&vbox).css_classes(["flat"]).build();
+        let (t, res) = (self.clone(), r.clone());
+        btn.connect_clicked(move |_| t.open_resource(&res));
+        btn.upcast()
+    }
+
+    fn open_resource(self: &Rc<Self>, r: &Value) {
+        let id = r["id"].as_str().unwrap_or("").to_string();
+        let name = r.pointer("/attributes/name").and_then(Value::as_str).unwrap_or("").to_string();
+        match r["type"].as_str().unwrap_or("") {
+            "albums" => self.open_container("album", &id, false),
+            "library-albums" => self.open_container("album", &id, true),
+            "playlists" => self.open_container("playlist", &id, false),
+            "library-playlists" => self.open_container("playlist", &id, true),
+            "stations" => self.engine.send(json!({"cmd": "setQueue", "kind": "station", "ids": [id]})),
+            "artists" => {
+                self.push_nav();
+                self.open_songs_list(
+                    &name,
+                    &format!("/v1/catalog/{{{{storefrontId}}}}/artists/{id}/view/top-songs"),
+                    json!({"limit": 20}),
+                );
+            }
+            other => self.toast(&format!("Can't open {other}")),
+        }
+    }
+
+    // ───────────────────────────── list page ─────────────────────────────
+
+    fn reset_list(&self, title: &str, subtitle: &str, art_url: &str) {
+        self.ui.list_title.set_label(title);
+        self.ui.list_subtitle.set_label(subtitle);
+        self.ui.list_art.set_visible(!art_url.is_empty());
+        art::load(&self.ui.list_art, &art::sized(art_url, 320));
+        self.ui.list_tracks.remove_all();
+        self.ui.list_more.set_visible(false);
+        self.ui.list_scroll.vadjustment().set_value(0.0);
+        self.ui.stack.set_visible_child_name("list");
+    }
+
+    fn append_tracks(self: &Rc<Self>, tracks: Vec<TrackInfo>) {
+        let start = self.list_ctx.borrow().tracks.len();
+        for (i, t) in tracks.iter().enumerate() {
+            let idx = start + i;
+            let this = self.clone();
+            let row = self.track_row(t, move || this.play_list_ctx(idx, false));
+            self.ui.list_tracks.append(&row);
+        }
+        self.list_ctx.borrow_mut().tracks.extend(tracks);
+    }
+
+    fn open_songs_list(self: &Rc<Self>, title: &str, path: &str, params: Value) {
+        self.reset_list(title, "", "");
+        *self.list_ctx.borrow_mut() = ListCtx { kind: "songs".into(), ..Default::default() };
+        let (this, path) = (self.clone(), path.to_string());
+        glib::spawn_future_local(async move {
+            match this.engine.api(&path, params).await {
+                Ok(v) => this.fill_list_from(&v),
+                Err(e) => this.toast(&format!("Couldn't load: {e}")),
+            }
+        });
+    }
+
+    fn fill_list_from(self: &Rc<Self>, v: &Value) {
+        let tracks: Vec<TrackInfo> = v["data"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|r| matches!(r["type"].as_str(), Some("songs" | "library-songs")))
+                    .map(TrackInfo::from_resource)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.append_tracks(tracks);
+        let next = v["next"].as_str().map(String::from);
+        self.ui.list_more.set_visible(next.is_some());
+        self.list_ctx.borrow_mut().next = next;
+        let n = self.list_ctx.borrow().tracks.len();
+        if self.list_ctx.borrow().kind == "songs" {
+            self.ui.list_subtitle.set_label(&format!("{n} songs"));
+        }
+    }
+
+    fn list_load_more(self: &Rc<Self>) {
+        let Some(next) = self.list_ctx.borrow_mut().next.take() else { return };
+        self.ui.list_more.set_visible(false);
+        let (path, params) = split_next(&next);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            match this.engine.api(&path, params).await {
+                Ok(v) => this.fill_list_from(&v),
+                Err(e) => this.toast(&format!("Couldn't load more: {e}")),
+            }
+        });
+    }
+
+    fn open_container(self: &Rc<Self>, kind: &str, id: &str, library: bool) {
+        self.push_nav();
+        self.reset_list("Loading…", "", "");
+        *self.list_ctx.borrow_mut() = ListCtx { kind: kind.into(), id: id.into(), ..Default::default() };
+        let plural = if kind == "album" { "albums" } else { "playlists" };
+        let path = if library {
+            format!("/v1/me/library/{plural}/{id}")
+        } else {
+            format!("/v1/catalog/{{{{storefrontId}}}}/{plural}/{id}")
+        };
+        let this = self.clone();
+        let library_tracks = library.then(|| format!("/v1/me/library/{plural}/{id}/tracks"));
+        glib::spawn_future_local(async move {
+            let v = match this.engine.api(&path, json!({"include": "tracks"})).await {
+                Ok(v) => v,
+                Err(e) => return this.toast(&format!("Couldn't open: {e}")),
+            };
+            let r = &v["data"][0];
+            let a = &r["attributes"];
+            let sub = [a["artistName"].as_str(), a["curatorName"].as_str(), a.pointer("/description/short").and_then(Value::as_str)]
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            this.ui.list_title.set_label(a["name"].as_str().unwrap_or(""));
+            this.ui.list_subtitle.set_label(&sub);
+            let art_url = a.pointer("/artwork/url").and_then(Value::as_str).unwrap_or("");
+            this.ui.list_art.set_visible(!art_url.is_empty());
+            art::load(&this.ui.list_art, &art::sized(art_url, 320));
+            if let Some(tp) = library_tracks {
+                match this.engine.api(&tp, json!({"limit": 100})).await {
+                    Ok(tv) => this.fill_list_from(&tv),
+                    Err(e) => this.toast(&format!("Couldn't load tracks: {e}")),
+                }
+            } else if let Some(rel) = r.pointer("/relationships/tracks") {
+                this.fill_list_from(rel);
+            }
+        });
+    }
+
+    fn play_list_ctx(self: &Rc<Self>, index: usize, shuffle: bool) {
+        let ctx = self.list_ctx.borrow().clone();
+        if ctx.tracks.is_empty() {
+            return;
+        }
+        self.ui.shuffle_button.set_active(shuffle);
+        let cmd = if ctx.kind == "album" || ctx.kind == "playlist" {
+            json!({"cmd": "setQueue", "kind": ctx.kind, "ids": [ctx.id], "startIndex": index, "shuffle": shuffle})
+        } else {
+            // Cap the queue around the chosen song to keep MusicKit snappy.
+            let lo = index.saturating_sub(50);
+            let hi = (index + 150).min(ctx.tracks.len());
+            let ids: Vec<&str> = ctx.tracks[lo..hi].iter().map(|t| t.id.as_str()).collect();
+            json!({"cmd": "setQueue", "kind": "songs", "ids": ids, "startIndex": index - lo, "shuffle": shuffle})
+        };
+        self.engine.send(cmd);
+    }
+
+    // ───────────────────────────── grid page ─────────────────────────────
+
+    fn open_grid(self: &Rc<Self>, title: &str, path: &str, params: Value, kind: &str) {
+        self.ui.grid_title.set_label(title);
+        self.ui.grid_flow.remove_all();
+        self.ui.grid_more.set_visible(false);
+        self.ui.stack.set_visible_child_name("grid");
+        let (this, path, kind) = (self.clone(), path.to_string(), kind.to_string());
+        glib::spawn_future_local(async move {
+            match this.engine.api(&path, params).await {
+                Ok(v) => this.fill_grid(&v, &kind),
+                Err(e) => this.toast(&format!("Couldn't load: {e}")),
+            }
+        });
+    }
+
+    fn fill_grid(self: &Rc<Self>, v: &Value, kind: &str) {
+        for r in v["data"].as_array().into_iter().flatten() {
+            self.ui.grid_flow.append(&self.card(r, None));
+        }
+        let next = v["next"].as_str().map(String::from);
+        self.ui.grid_more.set_visible(next.is_some());
+        *self.grid_next.borrow_mut() = next.map(|n| (n, kind.to_string()));
+    }
+
+    fn grid_load_more(self: &Rc<Self>) {
+        let Some((next, kind)) = self.grid_next.borrow_mut().take() else { return };
+        self.ui.grid_more.set_visible(false);
+        let (path, params) = split_next(&next);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            match this.engine.api(&path, params).await {
+                Ok(v) => this.fill_grid(&v, &kind),
+                Err(e) => this.toast(&format!("Couldn't load more: {e}")),
+            }
+        });
+    }
+
+    fn open_for_you(self: &Rc<Self>) {
+        self.ui.grid_title.set_label("For You");
+        self.ui.grid_flow.remove_all();
+        self.ui.grid_more.set_visible(false);
+        self.ui.stack.set_visible_child_name("grid");
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let mut seen = std::collections::HashSet::new();
+            if let Ok(v) = this.engine.api("/v1/me/history/heavy-rotation", json!({"limit": 10})).await {
+                for r in v["data"].as_array().into_iter().flatten() {
+                    if seen.insert(r["id"].as_str().unwrap_or("").to_string()) {
+                        this.ui.grid_flow.append(&this.card(r, Some("On repeat")));
+                    }
+                }
+            }
+            match this.engine.api("/v1/me/recommendations", json!({"limit": 10})).await {
+                Ok(v) => {
+                    for rec in v["data"].as_array().into_iter().flatten() {
+                        let section = rec
+                            .pointer("/attributes/title/stringForDisplay")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        for r in rec.pointer("/relationships/contents/data").and_then(Value::as_array).into_iter().flatten() {
+                            if seen.insert(r["id"].as_str().unwrap_or("").to_string()) {
+                                this.ui.grid_flow.append(&this.card(r, Some(&section)));
+                            }
+                        }
+                    }
+                }
+                Err(e) => this.toast(&format!("Couldn't load recommendations: {e}")),
+            }
+        });
+    }
+
+    // ───────────────────────────── search ─────────────────────────────
+
+    fn search(self: &Rc<Self>, q: String) {
+        let gen = self.search_gen.get() + 1;
+        self.search_gen.set(gen);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let res = this
+                .engine
+                .api(
+                    "/v1/catalog/{{storefrontId}}/search",
+                    json!({"term": q, "types": "songs,albums,artists,playlists", "limit": 12}),
+                )
+                .await;
+            if this.search_gen.get() != gen {
+                return; // a newer search superseded this one
+            }
+            let v = match res {
+                Ok(v) => v,
+                Err(e) => return this.toast(&format!("Search failed: {e}")),
+            };
+            let out = &this.ui.search_results;
+            clear_box(out);
+            let section = |title: &str| {
+                let l = gtk::Label::builder().label(title).xalign(0.0).css_classes(["title-3"]).build();
+                out.append(&l);
+            };
+            // Songs
+            let songs: Vec<TrackInfo> = v
+                .pointer("/results/songs/data")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(TrackInfo::from_resource).collect())
+                .unwrap_or_default();
+            if !songs.is_empty() {
+                section("Songs");
+                let lb = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+                let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
+                for (i, s) in songs.iter().enumerate() {
+                    let (e, ids) = (this.engine.clone(), ids.clone());
+                    lb.append(&this.track_row(s, move || {
+                        e.send(json!({"cmd": "setQueue", "kind": "songs", "ids": ids, "startIndex": i}))
+                    }));
+                }
+                out.append(&lb);
+            }
+            for (key, title) in [("artists", "Artists"), ("albums", "Albums"), ("playlists", "Playlists")] {
+                let items = v.pointer(&format!("/results/{key}/data")).and_then(Value::as_array);
+                let Some(items) = items.filter(|a| !a.is_empty()) else { continue };
+                section(title);
+                let flow = gtk::FlowBox::builder()
+                    .selection_mode(gtk::SelectionMode::None)
+                    .homogeneous(true)
+                    .min_children_per_line(2)
+                    .max_children_per_line(8)
+                    .column_spacing(12)
+                    .row_spacing(12)
+                    .build();
+                for r in items {
+                    flow.append(&this.card(r, if key == "artists" { Some("Artist") } else { None }));
+                }
+                out.append(&flow);
+            }
+            if out.first_child().is_none() {
+                let l = gtk::Label::builder().label("No results").css_classes(["dim-label"]).build();
+                out.append(&l);
+            }
+        });
+    }
+
+    // ───────────────────────────── queue ─────────────────────────────
+
+    pub fn refresh_queue(self: &Rc<Self>) {
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let Ok(v) = this.engine.request(json!({"cmd": "getQueue"})).await else { return };
+            this.ui.queue_list.remove_all();
+            let pos = v["position"].as_i64().unwrap_or(-1);
+            for (i, it) in v["items"].as_array().into_iter().flatten().enumerate() {
+                let t = TrackInfo::from_item(it);
+                let e = this.engine.clone();
+                let row = this.track_row(&t, move || e.send(json!({"cmd": "changeToIndex", "index": i})));
+                if i as i64 == pos {
+                    row.add_css_class("accent");
+                    row.set_subtitle(&format!("▶ Now playing · {}", glib::markup_escape_text(&t.artist)));
+                } else if (i as i64) < pos {
+                    row.set_opacity(0.5);
+                }
+                this.ui.queue_list.append(&row);
+            }
+        });
+    }
+
+    // ───────────────────────────── settings ─────────────────────────────
+
+    fn load_settings_into_form(&self) {
+        let c = self.cfg.borrow();
+        let ui = &self.ui;
+        ui.set_token.set_text(&c.apple.developer_token);
+        ui.set_team.set_text(&c.apple.team_id);
+        ui.set_key_id.set_text(&c.apple.key_id);
+        ui.set_p8.set_text(&c.apple.private_key_path);
+        ui.set_origin.set_text(&c.apple.origin);
+        ui.set_autoplay.set_selected(autoplay_index(&c.playback.autoplay));
+        ui.set_discord.set_active(c.discord.enabled);
+        ui.set_discord_id.set_text(&c.discord.client_id);
+        ui.set_lastfm.set_active(c.lastfm.enabled);
+        ui.set_lastfm_key.set_text(&c.lastfm.api_key);
+        ui.set_lastfm_secret.set_text(&c.lastfm.api_secret);
+        ui.set_lastfm_user.set_text(&c.lastfm.username);
+        ui.set_lastfm_pass.set_text("");
+    }
+
+    fn save_settings(self: &Rc<Self>) {
+        let ui = &self.ui;
+        let engine_changed;
+        {
+            let mut c = self.cfg.borrow_mut();
+            let before = (
+                c.apple.developer_token.clone(),
+                c.apple.team_id.clone(),
+                c.apple.key_id.clone(),
+                c.apple.private_key_path.clone(),
+                c.apple.origin.clone(),
+            );
+            c.apple.developer_token = ui.set_token.text().trim().to_string();
+            c.apple.team_id = ui.set_team.text().trim().to_string();
+            c.apple.key_id = ui.set_key_id.text().trim().to_string();
+            c.apple.private_key_path = ui.set_p8.text().trim().to_string();
+            c.apple.origin = ui.set_origin.text().trim().to_string();
+            c.discord.enabled = ui.set_discord.is_active();
+            c.discord.client_id = ui.set_discord_id.text().trim().to_string();
+            c.lastfm.enabled = ui.set_lastfm.is_active();
+            c.lastfm.api_key = ui.set_lastfm_key.text().trim().to_string();
+            c.lastfm.api_secret = ui.set_lastfm_secret.text().trim().to_string();
+            c.lastfm.username = ui.set_lastfm_user.text().trim().to_string();
+            engine_changed = before
+                != (
+                    c.apple.developer_token.clone(),
+                    c.apple.team_id.clone(),
+                    c.apple.key_id.clone(),
+                    c.apple.private_key_path.clone(),
+                    c.apple.origin.clone(),
+                );
+            if let Err(e) = c.save() {
+                drop(c);
+                self.toast(&format!("Couldn't save settings: {e}"));
+                return;
+            }
+        }
+        let password = ui.set_lastfm_pass.text().to_string();
+        ui.set_lastfm_pass.set_text("");
+        self.integ.send(IntegMsg::Reconfigure(self.cfg.borrow().clone(), (!password.is_empty()).then_some(password)));
+        self.set_autoplay_mode(ui.set_autoplay.selected());
+        if engine_changed {
+            self.start_engine();
+        }
+        self.toast("Settings saved");
+    }
+
+    // ───────────────────────────── MPRIS ─────────────────────────────
+
+    fn start_mpris(self: &Rc<Self>) {
+        let (tx, rx) = async_channel::unbounded();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            match amlite::mpris::Mpris::start(tx).await {
+                Ok(m) => *this.mpris.borrow_mut() = Some(m),
+                Err(e) => eprintln!("[mpris] disabled: {e}"),
+            }
+        });
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            use amlite::mpris::MprisCmd;
+            while let Ok(cmd) = rx.recv().await {
+                let e = &this.engine;
+                match cmd {
+                    MprisCmd::Play => e.send(json!({"cmd": "play"})),
+                    MprisCmd::Pause => e.send(json!({"cmd": "pause"})),
+                    MprisCmd::PlayPause => e.send(json!({"cmd": "toggle"})),
+                    MprisCmd::Stop => e.send(json!({"cmd": "stop"})),
+                    MprisCmd::Next => e.send(json!({"cmd": "next"})),
+                    MprisCmd::Previous => e.send(json!({"cmd": "previous"})),
+                    MprisCmd::Seek(off_us) => e.send(json!({"cmd": "seek",
+                        "position": (this.position.get() + off_us as f64 / 1e6).max(0.0)})),
+                    MprisCmd::SetPosition(us) => e.send(json!({"cmd": "seek", "position": us as f64 / 1e6})),
+                    MprisCmd::Volume(v) => this.ui.volume_adj.set_value(v.clamp(0.0, 1.0)),
+                    MprisCmd::Raise => this.ui.window.present(),
+                    #[allow(unreachable_patterns)]
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    pub fn shutdown(&self) {
+        self.finish_track_accounting();
+        self.integ.send(IntegMsg::Clear);
+        self.engine.stop();
+    }
+}

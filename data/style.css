@@ -1,0 +1,11 @@
+.player-bar { padding: 6px 12px; border-top: 1px solid alpha(currentColor, 0.12); }
+.track-title { font-weight: 600; }
+.track-sub { opacity: 0.65; font-size: 0.9em; }
+.art { border-radius: 6px; }
+.card-art { border-radius: 10px; }
+.card-title { font-weight: 600; }
+.lyric { font-size: 1.6em; font-weight: 700; opacity: 0.35; transition: opacity 200ms ease; }
+.lyric.current { opacity: 1.0; }
+.lyric.unsynced { opacity: 0.9; font-size: 1.2em; }
+.time-label { font-feature-settings: "tnum"; font-size: 0.85em; opacity: 0.7; }
+.header-art { border-radius: 12px; }

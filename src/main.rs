@@ -1,0 +1,53 @@
+mod art;
+mod autoplay;
+mod engine;
+mod integrations;
+mod ui;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::{gdk, gio};
+
+const APP_ID: &str = "io.github.amlite.Amlite";
+
+fn main() -> gtk::glib::ExitCode {
+    gio::resources_register_include!("amlite.gresource").expect("register resources");
+
+    // `--mock` runs the engine with fake data (no Apple account needed) for UI testing.
+    let mut args: Vec<String> = std::env::args().collect();
+    let mock = std::env::var_os("AMLITE_MOCK").is_some() || args.iter().any(|a| a == "--mock");
+    args.retain(|a| a != "--mock");
+
+    let app = adw::Application::builder().application_id(APP_ID).build();
+    let state: Rc<RefCell<Option<Rc<ui::App>>>> = Rc::default();
+
+    app.connect_startup(|_| {
+        let css = gtk::CssProvider::new();
+        css.load_from_resource("/io/github/amlite/style.css");
+        gtk::style_context_add_provider_for_display(
+            &gdk::Display::default().expect("display"),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    });
+
+    let s = state.clone();
+    app.connect_activate(move |app| {
+        if let Some(a) = s.borrow().as_ref() {
+            a.ui.window.present();
+            return;
+        }
+        *s.borrow_mut() = Some(ui::App::new(app, mock));
+    });
+
+    let s = state.clone();
+    app.connect_shutdown(move |_| {
+        if let Some(a) = s.borrow_mut().take() {
+            a.shutdown();
+        }
+    });
+
+    app.run_with_args(&args)
+}

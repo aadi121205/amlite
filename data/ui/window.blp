@@ -1,0 +1,736 @@
+using Gtk 4.0;
+using Adw 1;
+
+Adw.ApplicationWindow window {
+  default-width: 1150;
+  default-height: 740;
+  width-request: 360;
+  height-request: 400;
+  title: "amlite";
+
+  Adw.Breakpoint {
+    condition ("max-width: 700sp")
+
+    setters {
+      split.collapsed: true;
+      volume_scale.visible: false;
+      autoplay_dropdown.visible: false;
+    }
+  }
+
+  content: Adw.ToastOverlay toasts {
+    Adw.ToolbarView {
+      content: Adw.NavigationSplitView split {
+        min-sidebar-width: 200;
+        max-sidebar-width: 240;
+
+        sidebar: Adw.NavigationPage {
+          title: "amlite";
+
+          child: Adw.ToolbarView {
+            [top]
+            Adw.HeaderBar {
+              [end]
+              MenuButton {
+                icon-name: "open-menu-symbolic";
+                menu-model: app_menu;
+                tooltip-text: "Menu";
+              }
+            }
+
+            content: ScrolledWindow {
+              hscrollbar-policy: never;
+
+              ListBox sidebar_list {
+                styles [
+                  "navigation-sidebar",
+                ]
+
+                Adw.ActionRow {
+                  name: "search";
+                  title: "Search";
+
+                  [prefix]
+                  Image {
+                    icon-name: "system-search-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  name: "foryou";
+                  title: "For You";
+
+                  [prefix]
+                  Image {
+                    icon-name: "starred-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  name: "recent";
+                  title: "Recently Played";
+
+                  [prefix]
+                  Image {
+                    icon-name: "document-open-recent-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  name: "songs";
+                  title: "Songs";
+
+                  [prefix]
+                  Image {
+                    icon-name: "audio-x-generic-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  name: "albums";
+                  title: "Albums";
+
+                  [prefix]
+                  Image {
+                    icon-name: "media-optical-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  name: "playlists";
+                  title: "Playlists";
+
+                  [prefix]
+                  Image {
+                    icon-name: "view-list-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  name: "queue";
+                  title: "Queue";
+
+                  [prefix]
+                  Image {
+                    icon-name: "view-list-bullet-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  name: "lyrics";
+                  title: "Lyrics";
+
+                  [prefix]
+                  Image {
+                    icon-name: "format-justify-center-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  name: "settings";
+                  title: "Settings";
+
+                  [prefix]
+                  Image {
+                    icon-name: "emblem-system-symbolic";
+                  }
+                }
+              }
+            };
+          };
+        };
+
+        content: Adw.NavigationPage content_page {
+          title: "Search";
+
+          child: Adw.ToolbarView {
+            [top]
+            Adw.HeaderBar {
+              [start]
+              Button back_button {
+                icon-name: "go-previous-symbolic";
+                tooltip-text: "Back";
+                visible: false;
+              }
+
+              [end]
+              Button account_button {
+                label: "Sign in";
+
+                styles [
+                  "suggested-action",
+                ]
+              }
+            }
+
+            content: Stack stack {
+              transition-type: crossfade;
+
+              StackPage {
+                name: "status";
+
+                child: Adw.StatusPage status_page {
+                  icon-name: "audio-x-generic-symbolic";
+                  title: "Starting…";
+                  description: "Launching the playback engine";
+
+                  child: Button status_button {
+                    halign: center;
+                    label: "Open Settings";
+                    visible: false;
+
+                    styles [
+                      "pill",
+                      "suggested-action",
+                    ]
+                  };
+                };
+              }
+
+              StackPage {
+                name: "search";
+
+                child: Box {
+                  orientation: vertical;
+
+                  Adw.Clamp {
+                    maximum-size: 640;
+                    margin-top: 12;
+                    margin-bottom: 6;
+                    margin-start: 12;
+                    margin-end: 12;
+
+                    SearchEntry search_entry {
+                      placeholder-text: "Songs, albums, artists, playlists";
+                    }
+                  }
+
+                  ScrolledWindow {
+                    vexpand: true;
+                    hscrollbar-policy: never;
+
+                    Adw.Clamp {
+                      maximum-size: 1000;
+
+                      Box search_results {
+                        orientation: vertical;
+                        spacing: 18;
+                        margin-start: 12;
+                        margin-end: 12;
+                        margin-bottom: 24;
+                      }
+                    }
+                  }
+                };
+              }
+
+              StackPage {
+                name: "list";
+
+                child: ScrolledWindow list_scroll {
+                  hscrollbar-policy: never;
+
+                  Adw.Clamp {
+                    maximum-size: 1000;
+
+                    Box {
+                      orientation: vertical;
+                      spacing: 12;
+                      margin-start: 12;
+                      margin-end: 12;
+                      margin-top: 12;
+                      margin-bottom: 24;
+
+                      Box list_header {
+                        spacing: 18;
+
+                        Picture list_art {
+                          width-request: 160;
+                          height-request: 160;
+                          content-fit: cover;
+                          visible: false;
+
+                          styles [
+                            "header-art",
+                          ]
+                        }
+
+                        Box {
+                          orientation: vertical;
+                          valign: end;
+                          spacing: 6;
+
+                          Label list_title {
+                            xalign: 0;
+                            wrap: true;
+
+                            styles [
+                              "title-1",
+                            ]
+                          }
+
+                          Label list_subtitle {
+                            xalign: 0;
+                            wrap: true;
+
+                            styles [
+                              "dim-label",
+                            ]
+                          }
+
+                          Box {
+                            spacing: 8;
+                            margin-top: 6;
+
+                            Button list_play {
+                              label: "Play";
+
+                              styles [
+                                "pill",
+                                "suggested-action",
+                              ]
+                            }
+
+                            Button list_shuffle {
+                              label: "Shuffle";
+
+                              styles [
+                                "pill",
+                              ]
+                            }
+                          }
+                        }
+                      }
+
+                      ListBox list_tracks {
+                        selection-mode: none;
+
+                        styles [
+                          "boxed-list",
+                        ]
+                      }
+
+                      Button list_more {
+                        label: "Load more";
+                        halign: center;
+                        visible: false;
+
+                        styles [
+                          "pill",
+                        ]
+                      }
+                    }
+                  }
+                };
+              }
+
+              StackPage {
+                name: "grid";
+
+                child: ScrolledWindow grid_scroll {
+                  hscrollbar-policy: never;
+
+                  Box {
+                    orientation: vertical;
+                    margin-start: 12;
+                    margin-end: 12;
+                    margin-top: 12;
+                    margin-bottom: 24;
+                    spacing: 12;
+
+                    Label grid_title {
+                      xalign: 0;
+
+                      styles [
+                        "title-1",
+                      ]
+                    }
+
+                    FlowBox grid_flow {
+                      homogeneous: true;
+                      selection-mode: none;
+                      min-children-per-line: 2;
+                      max-children-per-line: 8;
+                      row-spacing: 12;
+                      column-spacing: 12;
+                      valign: start;
+                    }
+
+                    Button grid_more {
+                      label: "Load more";
+                      halign: center;
+                      visible: false;
+
+                      styles [
+                        "pill",
+                      ]
+                    }
+                  }
+                };
+              }
+
+              StackPage {
+                name: "queue";
+
+                child: ScrolledWindow {
+                  hscrollbar-policy: never;
+
+                  Adw.Clamp {
+                    maximum-size: 900;
+
+                    Box {
+                      orientation: vertical;
+                      spacing: 12;
+                      margin-start: 12;
+                      margin-end: 12;
+                      margin-top: 12;
+                      margin-bottom: 24;
+
+                      Label {
+                        label: "Queue";
+                        xalign: 0;
+
+                        styles [
+                          "title-1",
+                        ]
+                      }
+
+                      Label queue_mode_label {
+                        xalign: 0;
+
+                        styles [
+                          "dim-label",
+                        ]
+                      }
+
+                      ListBox queue_list {
+                        selection-mode: none;
+
+                        styles [
+                          "boxed-list",
+                        ]
+                      }
+                    }
+                  }
+                };
+              }
+
+              StackPage {
+                name: "lyrics";
+
+                child: ScrolledWindow lyrics_scroll {
+                  hscrollbar-policy: never;
+
+                  Adw.Clamp {
+                    maximum-size: 760;
+
+                    Box lyrics_box {
+                      orientation: vertical;
+                      spacing: 14;
+                      margin-start: 24;
+                      margin-end: 24;
+                      margin-top: 48;
+                      margin-bottom: 240;
+                    }
+                  }
+                };
+              }
+
+              StackPage {
+                name: "settings";
+
+                child: Adw.PreferencesPage {
+                  Adw.PreferencesGroup {
+                    title: "Apple Music developer token";
+                    description: "Apple's API needs a MusicKit developer token. Paste one, or sign your own from an Apple Developer MusicKit key (.p8). Changes restart the playback engine.";
+
+                    Adw.PasswordEntryRow set_token {
+                      title: "Developer token (JWT)";
+                    }
+
+                    Adw.EntryRow set_team {
+                      title: "Team ID";
+                    }
+
+                    Adw.EntryRow set_key_id {
+                      title: "Key ID";
+                    }
+
+                    Adw.EntryRow set_p8 {
+                      title: "Private key path (.p8)";
+                    }
+
+                    Adw.EntryRow set_origin {
+                      title: "Engine origin";
+                    }
+                  }
+
+                  Adw.PreferencesGroup {
+                    title: "Playback";
+
+                    Adw.ComboRow set_autoplay {
+                      title: "Autoplay";
+                      subtitle: "What plays when the queue runs out";
+
+                      model: StringList {
+                        strings [
+                          "Off",
+                          "Apple Music autoplay",
+                          "amlite Mix (local recommender)",
+                        ]
+                      };
+                    }
+                  }
+
+                  Adw.PreferencesGroup {
+                    title: "Discord";
+
+                    Adw.SwitchRow set_discord {
+                      title: "Rich presence";
+                    }
+
+                    Adw.EntryRow set_discord_id {
+                      title: "Discord application ID";
+                    }
+                  }
+
+                  Adw.PreferencesGroup {
+                    title: "Last.fm";
+
+                    Adw.SwitchRow set_lastfm {
+                      title: "Scrobbling";
+                    }
+
+                    Adw.EntryRow set_lastfm_key {
+                      title: "API key";
+                    }
+
+                    Adw.PasswordEntryRow set_lastfm_secret {
+                      title: "API secret";
+                    }
+
+                    Adw.EntryRow set_lastfm_user {
+                      title: "Username";
+                    }
+
+                    Adw.PasswordEntryRow set_lastfm_pass {
+                      title: "Password (used once to get a session, never stored)";
+                    }
+                  }
+
+                  Adw.PreferencesGroup {
+                    Button set_save {
+                      label: "Save";
+                      halign: center;
+
+                      styles [
+                        "pill",
+                        "suggested-action",
+                      ]
+                    }
+                  }
+                };
+              }
+            };
+          };
+        };
+      };
+
+      [bottom]
+      Box player_bar {
+        spacing: 12;
+
+        styles [
+          "player-bar",
+        ]
+
+        Picture now_art {
+          width-request: 52;
+          height-request: 52;
+          content-fit: cover;
+          valign: center;
+
+          styles [
+            "art",
+          ]
+        }
+
+        Box {
+          orientation: vertical;
+          valign: center;
+          width-request: 160;
+          hexpand: true;
+
+          Label now_title {
+            xalign: 0;
+            ellipsize: end;
+            label: "Not playing";
+
+            styles [
+              "track-title",
+            ]
+          }
+
+          Label now_artist {
+            xalign: 0;
+            ellipsize: end;
+
+            styles [
+              "track-sub",
+            ]
+          }
+        }
+
+        Box {
+          orientation: vertical;
+          hexpand: true;
+          valign: center;
+
+          Box {
+            halign: center;
+            spacing: 6;
+
+            ToggleButton shuffle_button {
+              icon-name: "media-playlist-shuffle-symbolic";
+              tooltip-text: "Shuffle";
+
+              styles [
+                "flat",
+              ]
+            }
+
+            Button prev_button {
+              icon-name: "media-skip-backward-symbolic";
+              tooltip-text: "Previous";
+
+              styles [
+                "flat",
+                "circular",
+              ]
+            }
+
+            Button play_button {
+              icon-name: "media-playback-start-symbolic";
+              tooltip-text: "Play/Pause";
+
+              styles [
+                "circular",
+                "suggested-action",
+              ]
+            }
+
+            Button next_button {
+              icon-name: "media-skip-forward-symbolic";
+              tooltip-text: "Next";
+
+              styles [
+                "flat",
+                "circular",
+              ]
+            }
+
+            Button repeat_button {
+              icon-name: "media-playlist-repeat-symbolic";
+              tooltip-text: "Repeat: off";
+              opacity: 0.5;
+
+              styles [
+                "flat",
+              ]
+            }
+          }
+
+          Box {
+            spacing: 6;
+
+            Label pos_label {
+              label: "0:00";
+              width-chars: 5;
+
+              styles [
+                "time-label",
+              ]
+            }
+
+            Scale seek_scale {
+              hexpand: true;
+              width-request: 200;
+
+              adjustment: Adjustment seek_adj {
+                lower: 0;
+                upper: 1;
+              };
+            }
+
+            Label dur_label {
+              label: "0:00";
+              width-chars: 5;
+
+              styles [
+                "time-label",
+              ]
+            }
+          }
+        }
+
+        Box {
+          valign: center;
+          spacing: 6;
+          hexpand: true;
+          halign: end;
+
+          DropDown autoplay_dropdown {
+            tooltip-text: "Autoplay";
+
+            model: StringList {
+              strings [
+                "Autoplay off",
+                "Apple autoplay",
+                "amlite Mix",
+              ]
+            };
+          }
+
+          Image {
+            icon-name: "audio-volume-high-symbolic";
+          }
+
+          Scale volume_scale {
+            width-request: 100;
+
+            adjustment: Adjustment volume_adj {
+              lower: 0;
+              upper: 1;
+              value: 1;
+              step-increment: 0.05;
+            };
+          }
+        }
+      }
+    }
+  };
+}
+
+menu app_menu {
+  section {
+    item {
+      label: "Sign out";
+      action: "app.signout";
+    }
+
+    item {
+      label: "Restart engine";
+      action: "app.restart-engine";
+    }
+
+    item {
+      label: "About amlite";
+      action: "app.about";
+    }
+
+    item {
+      label: "Quit";
+      action: "app.quit";
+    }
+  }
+}
