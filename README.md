@@ -7,7 +7,7 @@ There's no Electron and no visible browser. The UI is fully native, and only a s
 windowless web engine handles Apple's DRM-protected audio.
 
 > [!WARNING]
-> **Beta release (0.2.0-beta.1).** amlite is beta software: expect bugs, rough edges and
+> **Beta release (0.1.1).** amlite is beta software: expect bugs, rough edges and
 > changes between versions. Please [report issues](https://github.com/aadi121205/amlite/issues).
 
 > **Status:** early but usable day to day. Sign-in, library, search, playback, lyrics,
@@ -62,7 +62,7 @@ modules). Prebuilt `.deb` files are attached to the
 [GitHub releases](https://github.com/aadi121205/amlite/releases):
 
 ```sh
-sudo apt install ./amlite_0.2.0.beta.1_amd64.deb
+sudo apt install ./amlite_0.1.1_amd64.deb
 ```
 
 ### Portable binary
@@ -71,9 +71,9 @@ Each release also has `amlite-<ver>-x86_64-linux.tar.gz`, a prebuilt binary plus
 engine. It needs GTK4 >= 4.18, libadwaita >= 1.7 and python3 with PySide6 QtWebEngine.
 
 ```sh
-tar xzf amlite-0.2.0-beta.1-x86_64-linux.tar.gz
-amlite-0.2.0-beta.1-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
-amlite-0.2.0-beta.1-x86_64-linux/install.sh --uninstall
+tar xzf amlite-0.1.1-x86_64-linux.tar.gz
+amlite-0.1.1-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
+amlite-0.1.1-x86_64-linux/install.sh --uninstall
 ```
 
 **Widevine:** the engine needs the Widevine CDM for DRM playback. Installing Google

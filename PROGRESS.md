@@ -143,7 +143,7 @@
   - 63 Rust tests; engine 12/12 (one network-dependent real test is occasionally flaky); clippy 0 warnings
   - Screenshot tour 10/10, sign-in tour OK, click tour 55/55
 
-### Done (0.2.0-beta.1: layout, browse, crossfade)
+### Done (0.1.1: layout, browse, crossfade)
 - [x] Queue and lyrics are separate right-side panels (`Adw.OverlaySplitView`), toggled from the play bar; they overlay when the window is narrow
 - [x] Play bar is a floating rounded island with smaller text; clicking the art/title opens the playing song's album (library or catalog)
 - [x] Explore page: Apple Music charts (top songs/albums/playlists), overall or per genre

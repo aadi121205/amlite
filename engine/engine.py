@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-ENGINE_VERSION = "0.2.0"
+ENGINE_VERSION = "0.1.1"
 MUSICKIT_URL = "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
 DEFAULT_ORIGIN = "https://amlite.app/"
 
