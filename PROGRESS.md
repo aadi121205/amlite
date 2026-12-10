@@ -96,6 +96,34 @@
   - Tests: engine 11/11 (new `test_session_file`), 59 Rust tests, clippy 0 warnings, mock sign-in tour and main tour pass
   - `--probe-media`: widevine true, mseAac true, AAC playback OK. One run timed out and two re-runs passed; it looks flaky under load
 
+### Done (media controls and audio quality, merged into main)
+- [x] **Playback confirmed on the user's real Apple Music account**: Pink Floyd "Time" played through amlite
+- [x] Engine: Chromium's duplicate MPRIS player is disabled
+  - The duplicate was `chromium.instanceN`, with length INT64_MAX
+  - Flag: `--disable-features=HardwareMediaKeyHandling,MediaSessionService`
+  - Verified in 3/3 runs (1 player with the flag, a duplicate without it); AAC playback still OK
+- [x] MPRIS improvements
+  - Ordered property queue
+  - On track change: Metadata, then `Seeked(0)`, and Position resets to 0. `Seeked` also fires on jumps over 2 s
+  - `xesam:asText` holds the full plain lyrics (left out when there are none)
+  - Stopped/cleared when playback ends
+  - Shuffle and LoopStatus work in both directions
+  - Tests run on a private dbus-daemon
+- [x] Live synced lyrics for the Dynamic Music Pill (`src/traylyric.rs`)
+  - Pushes the current line with word timings via `org.gnome.Shell.TrayLyric` UpdateLyric (sender "amlite")
+  - Clears on track change and stop; sends ♪ in instrumental gaps
+- [x] Audio quality setting: `[playback] quality` = `high` (256 kbps AAC) or `standard` (64 kbps)
+  - New engine command `setQuality`; `ready` reports the quality
+  - MusicKit web has no Lossless or Atmos (verified from the musickit.js source)
+- [x] Tests: 63 Rust, engine 12/12, clippy 0 warnings, UI tour OK
+
+### In progress (separate branch, not merged yet)
+- [ ] Fix for clicks and the sidebar
+- [ ] Recently Added
+- [ ] Play button that appears when hovering over a card
+- [ ] Square cards
+- [ ] Blue accent theme
+
 ### Memory
 - **Total: about 230 MB** (UI 32 MB + engine 199 MB), with MusicKit loaded on a real token
 - For comparison, Cider on the same machine: about 511 MB (233 MB resident + 278 MB swapped)
@@ -106,11 +134,11 @@
 - [x] Apple ID login popup renders Apple's sign-in form (idmsa.apple.com)
 - [x] Login reaches the password step and Apple's password check (tested with a fake account)
 - [ ] 2FA step with a real account
-- [ ] Full sign-in completed by the user (2FA)
-- [ ] Session persists across the engine restart after sign-in
-- [ ] Actual DRM audio playback
+- [x] Full sign-in completed by the user
+- [x] Session persists across the engine restart after sign-in (confirmed by the user)
+- [x] Actual DRM audio playback (confirmed on the user's account)
 - [ ] Item mapping on real data
 
 ### Next
-- [ ] User completes a real Apple ID sign-in and plays a song (first real DRM playback test)
+- [x] User completes a real Apple ID sign-in and plays a song (first real DRM playback test)
 - [ ] Packaging (.desktop / install script)
