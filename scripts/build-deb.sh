@@ -44,8 +44,10 @@ Description: lightweight native Apple Music client (beta)
  amlite is a GTK4/libadwaita Apple Music client written in Rust. Playback runs
  in a small, windowless QtWebEngine engine (MusicKit JS + the system Widevine
  CDM, e.g. from Google Chrome), so there is no Electron and no visible browser.
- Features: library, playlists, search, queue, synced lyrics, MPRIS, Discord
- rich presence, Last.fm scrobbling and a local "Mix" autoplay recommender.
+ Features: library editing, playlists, artist pages, search, charts, radio,
+ an editable queue, crossfade, synced and word-by-word lyrics, a full-screen
+ Now Playing view, a mini player, MPRIS, Discord rich presence, Last.fm
+ scrobbling and a local "Mix" autoplay recommender.
 CTRL
 cat > "$PKG/DEBIAN/postinst" <<'POST'
 #!/bin/sh

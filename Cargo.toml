@@ -19,3 +19,8 @@ ureq = "3.6.0"
 
 [build-dependencies]
 glib-build-tools = "0.22.8"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
