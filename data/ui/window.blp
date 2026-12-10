@@ -507,6 +507,18 @@ Adw.ApplicationWindow window {
                         ]
                       };
                     }
+
+                    Adw.ComboRow set_quality {
+                      title: "Audio quality";
+                      subtitle: "Applies from the next song. Apple's web player streams AAC only (no Lossless or Dolby Atmos).";
+
+                      model: StringList {
+                        strings [
+                          "High (256 kbps AAC)",
+                          "Data saver (64 kbps AAC)",
+                        ]
+                      };
+                    }
                   }
 
                   Adw.PreferencesGroup {

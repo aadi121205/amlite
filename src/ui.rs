@@ -7,7 +7,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use serde_json::{json, Value};
 
-use amlite::config::{Autoplay, Config};
+use amlite::config::{Autoplay, Config, Quality};
 use amlite::history::History;
 use amlite::lyrics::{self, Lyrics};
 use amlite::model::TrackInfo;
@@ -88,6 +88,7 @@ pub struct Ui {
     set_p8: adw::EntryRow,
     set_origin: adw::EntryRow,
     set_autoplay: adw::ComboRow,
+    set_quality: adw::ComboRow,
     set_low_memory: adw::SwitchRow,
     set_discord: adw::SwitchRow,
     set_discord_id: adw::EntryRow,
@@ -177,6 +178,14 @@ fn autoplay_index(mode: Autoplay) -> u32 {
     }
 }
 
+/// Row order of the "Audio quality" combo in Settings.
+fn quality_index(q: Quality) -> u32 {
+    match q {
+        Quality::High => 0,
+        Quality::Standard => 1,
+    }
+}
+
 fn autoplay_from(i: u32) -> Autoplay {
     match i {
         0 => Autoplay::Off,
@@ -244,6 +253,7 @@ impl App {
             set_p8: o!("set_p8"),
             set_origin: o!("set_origin"),
             set_autoplay: o!("set_autoplay"),
+            set_quality: o!("set_quality"),
             set_low_memory: o!("set_low_memory"),
             set_discord: o!("set_discord"),
             set_discord_id: o!("set_discord_id"),
@@ -508,9 +518,31 @@ impl App {
         let t = self.clone();
         ui.autoplay_dropdown.connect_selected_notify(move |d| t.set_autoplay_mode(d.selected()));
 
+        // Audio quality applies (and saves) immediately, like autoplay.
+        let t = self.clone();
+        ui.set_quality.connect_selected_notify(move |r| t.set_quality(r.selected()));
+
         // Settings
         let t = self.clone();
         ui.set_save.connect_clicked(move |_| t.save_settings());
+    }
+
+    fn set_quality(self: &Rc<Self>, idx: u32) {
+        let q = if idx == quality_index(Quality::Standard) { Quality::Standard } else { Quality::High };
+        {
+            let mut c = self.cfg.borrow_mut();
+            if c.playback.quality == q {
+                return;
+            }
+            c.playback.quality = q;
+            if let Err(e) = c.save() {
+                drop(c);
+                self.toast(&format!("Couldn't save settings: {e}"));
+            }
+        }
+        if self.engine_ready.get() && !self.needs_token.get() {
+            self.engine.send(json!({"cmd": "setQuality", "quality": q.as_str()}));
+        }
     }
 
     fn set_autoplay_mode(self: &Rc<Self>, idx: u32) {
@@ -646,6 +678,11 @@ impl App {
                 self.ui.autoplay_dropdown.set_selected(idx);
                 if !self.needs_token.get() {
                     self.apply_autoplay();
+                    // The engine reads [playback].quality at start; resend if it changed since.
+                    let q = self.cfg.borrow().playback.quality;
+                    if ev["quality"].as_str().is_some_and(|s| s != q.as_str()) {
+                        self.engine.send(json!({"cmd": "setQuality", "quality": q.as_str()}));
+                    }
                 }
                 let authorized = ev["authorized"].as_bool().unwrap_or(false);
                 if !self.needs_token.get() {
@@ -1403,6 +1440,7 @@ impl App {
         ui.set_p8.set_text(&c.apple.private_key_path);
         ui.set_origin.set_text(&c.apple.origin);
         ui.set_autoplay.set_selected(autoplay_index(c.playback.autoplay));
+        ui.set_quality.set_selected(quality_index(c.playback.quality));
         ui.set_low_memory.set_active(c.ui.low_memory);
         ui.set_discord.set_active(c.discord.enabled);
         ui.set_discord_id.set_text(&c.discord.client_id);

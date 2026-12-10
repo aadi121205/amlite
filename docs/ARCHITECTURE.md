@@ -46,6 +46,7 @@ widevine_path = ""            # empty = auto-detect (Chrome, Cider, chromium)
 
 [playback]
 autoplay = "mix"              # "off" | "apple" | "mix"
+quality = "high"              # "high" (256 kbps AAC) | "standard" (64 kbps AAC); unknown = high
 
 [discord]
 enabled = false
@@ -75,6 +76,7 @@ exactly one response line `{"id":N,"ok":true,"data":...}` or `{"id":N,"ok":false
 | `playNext` / `playLater` | `ids`: [song ids] | `{}` |
 | `changeToIndex` | `index` (int, queue index) | `{}` |
 | `setAutoplay` | `on` (bool) — MusicKit's own autoplay ("apple" mode) | `{}` |
+| `setQuality` | `quality`: `high` (256 kbps) \| `standard` (64 kbps) — sets `music.bitrate`; applies from the next item | `{"quality":...}` |
 | `setRepeat` | `mode` 0 none / 1 one / 2 all | `{}` |
 | `setShuffle` | `on` | `{}` |
 | `getQueue` | – | `{"position":int,"items":[Item]}` |
@@ -84,7 +86,7 @@ Engine → Rust unsolicited events (`{"event":...}`):
 
 | event | fields |
 |---|---|
-| `ready` | `authorized` bool, `storefront` string, `version` (MusicKit version) |
+| `ready` | `authorized` bool, `storefront` string, `version` (MusicKit version), `quality` (`high`\|`standard`, current `music.bitrate`; absent in signed-out mode) |
 | `auth` | `authorized` bool |
 | `state` | `state`: `none`\|`loading`\|`playing`\|`paused`\|`stopped`\|`ended`\|`waiting`\|`seeking`\|`completed` |
 | `time` | `position` (s, float), `duration` (s, float) — at most ~4 Hz |
@@ -152,6 +154,16 @@ Clarifications of the protocol above (additive, no semantic changes):
   `artworkUrl` has `{c}`/`{f}` normalised to `bb`/`jpg`, leaving only `{w}x{h}`.
 - **State**: MusicKit `stalled` is reported as `waiting`. When the queue runs out, `state` →
   `ended`/`completed` and (mock) `item: null`.
+- **Audio quality**: `[playback].quality` is passed to `MusicKit.configure({bitrate})` (and re-applied
+  after configure, since MusicKit may pick its own from `navigator.connection.downlink`); `setQuality`
+  changes `music.bitrate` at runtime. MusicKit JS v3 has only `MusicKit.PlaybackBitrate`
+  `{STANDARD: 64, HIGH: 256}`: when preparing an item it picks the asset flavor
+  (`…:ctrp256`/`ctrp64`) with bitrate ≤ `music.bitrate`, or the lowest/highest HLS bandwidth, so
+  the change applies from the next item, not mid-song. Its key systems only request
+  `audio/mp4;codecs="mp4a.40.2"` (AAC-LC); `LOSSLESS`/`HIGH_RESOLUTION_LOSSLESS`/`SPATIAL` exist only
+  as preference enums and never select a stream, so the web player can't do Lossless or Dolby Atmos.
+  Verified 2026-12-11 (sandbox, signed out, MusicKit 3.2646.0): `configure` with 64 → `music.bitrate`
+  64, `setQuality high` → 256 and back.
 - **Non-fatal startup error** if no Widevine CDM is found (playback will fail, API still works).
 - Env: `AMLITE_DEBUG=1` (page console → stderr), `AMLITE_ENGINE_GPU=1` (don't pass `--disable-gpu` and don't set the lean Qt env below).
   Paths honour `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME` (HTTP cache → `~/.cache/amlite/engine-cache`, 32 MiB).

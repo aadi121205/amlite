@@ -77,6 +77,8 @@ def validate_line(obj):
         check(isinstance(obj.get("authorized"), bool), "ready.authorized")
         check(isinstance(obj.get("storefront"), str), "ready.storefront")
         check(isinstance(obj.get("version"), str), "ready.version")
+        if "quality" in obj:
+            check(obj["quality"] in ("high", "standard"), "ready.quality %r" % obj["quality"])
     elif ev == "auth":
         check(isinstance(obj.get("authorized"), bool), "auth.authorized")
     elif ev == "state":
@@ -504,6 +506,46 @@ def test_mock_protocol_errors():
         e.kill()
 
 
+def test_mock_quality():
+    """[playback].quality -> ready.quality; setQuality validates and echoes; page gets the bitrate."""
+    sys.path.insert(0, HERE)
+    import importlib
+    import tomllib
+
+    eng = importlib.import_module("engine")
+    for text, want in (("", "high"), ('[playback]\nquality = "standard"', "standard"),
+                       ('[playback]\nquality = "HIGH"', "high"), ('[playback]\nquality = "lossless"', "high")):
+        check(eng.playback_quality(tomllib.loads(text)) == want, "playback_quality(%r)" % text)
+    page = eng.build_page_html("tok", "", "", None, "standard")
+    check('"bitrate": 64' in page, "page config carries bitrate 64")
+    check('"bitrate": 256' in eng.build_page_html("tok", "", "", None), "default bitrate 256")
+
+    tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
+    try:
+        path = os.path.join(tmp, "config.toml")
+        with open(path, "w") as f:
+            f.write('[playback]\nquality = "standard"\n')
+        e = mock_engine("--config", path)
+        try:
+            check(e.evs("ready")[0].get("quality") == "standard", "ready.quality from config")
+            check(e.ok("setQuality", quality="high") == {"quality": "high"}, "setQuality high echoed")
+            check(e.ok("setQuality", quality="standard") == {"quality": "standard"}, "setQuality standard echoed")
+            r = e.request("setQuality", quality="lossless")
+            check(not r["ok"] and "quality" in r["error"], "unsupported quality rejected")
+            check(not e.request("setQuality")["ok"], "missing quality rejected")
+            e.finish()
+        finally:
+            e.kill()
+        e = mock_engine("--config", os.path.join(tmp, "missing.toml"))
+        try:
+            check(e.evs("ready")[0].get("quality") == "high", "ready.quality defaults to high")
+            e.finish()
+        finally:
+            e.kill()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_mock_eof_exits():
     e = mock_engine()
     try:
@@ -721,7 +763,7 @@ def test_token_signing():
 SCRATCH = os.environ.get("AMLITE_TEST_TMP") or None
 
 TESTS = [test_token_signing, test_web_token_extract, test_session_file, test_mock_api, test_mock_auth, test_mock_playback, test_mock_auto_advance,
-         test_mock_protocol_errors, test_mock_eof_exits, test_real_no_token, test_real_invalid_token]
+         test_mock_protocol_errors, test_mock_quality, test_mock_eof_exits, test_real_no_token, test_real_invalid_token]
 
 
 def main():

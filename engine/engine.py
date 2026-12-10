@@ -165,6 +165,17 @@ def load_config(path=None):
         return {}, "cannot parse %s: %s" % (path, e)
 
 
+# [playback].quality -> MusicKit.PlaybackBitrate. MusicKit JS only has these two AAC
+# tiers (HIGH = 256, STANDARD = 64 kbps); no lossless/Atmos on the web.
+QUALITY_BITRATE = {"high": 256, "standard": 64}
+
+
+def playback_quality(cfg):
+    """[playback].quality from the config dict; unknown/missing -> "high"."""
+    q = str((cfg.get("playback") or {}).get("quality") or "").strip().lower()
+    return q if q in QUALITY_BITRATE else "high"
+
+
 def _b64url(b):
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
 
@@ -477,6 +488,8 @@ PAGE_JS = r"""
 (function () {
 'use strict';
 const CFG = window.__AMLITE_CFG;
+const QUALITY_BITRATE = {high: 256, standard: 64};  // MusicKit.PlaybackBitrate HIGH / STANDARD
+const qualityName = (b) => (Number(b) === QUALITY_BITRATE.standard ? 'standard' : 'high');
 let bridge = null;
 const outbox = [];
 let music = null;
@@ -661,6 +674,13 @@ async function dispatch(req) {
       if (!Number.isInteger(req.index)) throw new Error('index must be an integer');
       await music.changeToMediaAtIndex(req.index); return {};
     case 'setAutoplay': music.autoplayEnabled = !!req.on; return {};
+    case 'setQuality': {
+      // Takes effect from the next item MusicKit prepares (the bitrate picks the HLS/asset flavor).
+      const b = QUALITY_BITRATE[req.quality];
+      if (!b) throw new Error('quality must be "high" or "standard"');
+      music.bitrate = b;
+      return {quality: qualityName(music.bitrate)};
+    }
     case 'setRepeat': {
       const m = Number(req.mode);
       if (![0, 1, 2].includes(m)) throw new Error('mode must be 0, 1 or 2');
@@ -721,11 +741,14 @@ async function start() {
       for (const [k, v] of Object.entries(CFG.restore || {}))
         if (localStorage.getItem(k) === null) localStorage.setItem(k, v);
     } catch (e) { log('session restore failed: ' + errMsg(e)); }
-    const opts = {developerToken: CFG.token, app: {name: 'amlite', build: CFG.build}, suppressErrorDialog: true};
+    const opts = {developerToken: CFG.token, app: {name: 'amlite', build: CFG.build}, suppressErrorDialog: true,
+                  bitrate: CFG.bitrate || QUALITY_BITRATE.high};
     if (CFG.storefront) opts.storefrontId = CFG.storefront;
     const inst = await withTimeout(MusicKit.configure(opts), 45000, 'MusicKit.configure');
     music = inst || MusicKit.getInstance();
     if (!music) throw new Error('MusicKit.configure returned no instance');
+    // MusicKit may also guess a bitrate from navigator.connection; the configured one wins.
+    if (music.bitrate !== opts.bitrate) music.bitrate = opts.bitrate;
   } catch (e) { fatal('MusicKit.configure failed (developer token invalid?): ' + errMsg(e)); return; }
   // Validate the developer token with one cheap catalog request.
   try {
@@ -740,7 +763,7 @@ async function start() {
   }
   wire();
   ev('ready', {authorized: !!music.isAuthorized, storefront: String(music.storefrontId || CFG.storefront || ''),
-               version: String(MusicKit.version || '')});
+               version: String(MusicKit.version || ''), quality: qualityName(music.bitrate)});
   ev('volume', {value: num(music.volume)});
   post({internal: 'ready'});
 }
@@ -784,9 +807,10 @@ def save_session(items):
     os.replace(tmp, path)
 
 
-def build_page_html(token, storefront, qwebchannel_js, restore=None):
+def build_page_html(token, storefront, qwebchannel_js, restore=None, quality="high"):
     cfg = {
         "restore": restore or {},
+        "bitrate": QUALITY_BITRATE.get(quality, QUALITY_BITRATE["high"]),
         "token": token,
         "storefront": storefront,
         "build": ENGINE_VERSION,
@@ -1240,7 +1264,8 @@ def run_real(cfg, token, probe=False, source="config"):
         page.setHtml(build_probe_html(qwc_js), QUrl(origin))
         QTimer.singleShot(60000, lambda: (send({"error": "probe timed out"}), do_quit()))
     else:
-        page.setHtml(build_page_html(token, storefront, qwc_js, load_session()), QUrl(origin))
+        page.setHtml(build_page_html(token, storefront, qwc_js, load_session(),
+                                    playback_quality(cfg)), QUrl(origin))
     rc = app.exec()
 
     # orderly teardown: pages before profile
@@ -1715,6 +1740,7 @@ class MockPlayer:
         self.repeat = 0
         self.shuffle = False
         self.autoplay = False
+        self.quality = "high"
         self.last_time_emit = 0.0
 
     # ---- helpers ----
@@ -1974,6 +2000,13 @@ class MockPlayer:
         self.autoplay = bool(req.get("on"))
         return {}
 
+    def cmd_setQuality(self, req):
+        q = req.get("quality")
+        if q not in QUALITY_BITRATE:
+            raise ApiError('quality must be "high" or "standard"')
+        self.quality = q
+        return {"quality": q}
+
     def cmd_setRepeat(self, req):
         m = req.get("mode")
         if m not in (0, 1, 2) or isinstance(m, bool):
@@ -2027,9 +2060,10 @@ def run_mock_needs_token():
             respond_err(req["id"], "signed out (no developer token)")
 
 
-def run_mock(speed, authorized):
+def run_mock(speed, authorized, quality="high"):
     lib = MockLibrary("us")
     player = MockPlayer(lib, speed=speed, authorized=authorized)
+    player.quality = quality
     q = queue.Queue()
     start_stdin_thread(q.put, lambda: q.put(None))
     stop = threading.Event()
@@ -2040,7 +2074,8 @@ def run_mock(speed, authorized):
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
-    event("ready", authorized=authorized, storefront=lib.sf, version="mock-" + ENGINE_VERSION)
+    event("ready", authorized=authorized, storefront=lib.sf, version="mock-" + ENGINE_VERSION,
+          quality=player.quality)
     event("volume", value=player.volume)
     last = time.monotonic()
     while not stop.is_set():
@@ -2090,7 +2125,8 @@ def main(argv=None):
     if args.mock:
         if args.no_token:
             return run_mock_needs_token()
-        return run_mock(max(0.01, args.speed), not args.unauthorized)
+        mcfg, _ = load_config(args.config)
+        return run_mock(max(0.01, args.speed), not args.unauthorized, playback_quality(mcfg))
     cfg, err = load_config(args.config)
     if err:
         return run_failed(err)

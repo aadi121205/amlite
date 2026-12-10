@@ -29,6 +29,7 @@ widevine_path = ""             # empty = auto-detect (Chrome, Cider, chromium)
 
 [playback]
 autoplay = "mix"               # "off" | "apple" | "mix"
+quality = "high"               # "high" (256 kbps AAC) | "standard" (64 kbps AAC, data saver)
 
 [ui]
 low_memory = true              # software (cairo) rendering: ~50-100 MB less RAM, a bit more CPU
@@ -138,11 +139,56 @@ impl fmt::Display for Autoplay {
     }
 }
 
+/// Streaming quality: MusicKit JS's `PlaybackBitrate`. The web player only has these two
+/// AAC tiers (no lossless or Dolby Atmos outside Apple's FairPlay apps).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum Quality {
+    /// 256 kbps AAC (`PlaybackBitrate.HIGH`).
+    #[default]
+    High,
+    /// 64 kbps AAC (`PlaybackBitrate.STANDARD`), a data saver.
+    Standard,
+}
+
+impl Quality {
+    /// The value used in config.toml and in the engine's `setQuality` command.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Quality::High => "high",
+            Quality::Standard => "standard",
+        }
+    }
+}
+
+impl From<String> for Quality {
+    /// Unknown values fall back to the default (`high`) instead of failing the whole file.
+    fn from(s: String) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "standard" | "low" | "64" => Quality::Standard,
+            _ => Quality::High,
+        }
+    }
+}
+
+impl From<Quality> for String {
+    fn from(q: Quality) -> String {
+        q.as_str().to_owned()
+    }
+}
+
+impl fmt::Display for Quality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// `[playback]`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackConfig {
     pub autoplay: Autoplay,
+    pub quality: Quality,
 }
 
 /// `[ui]` — window rendering.
@@ -297,6 +343,7 @@ mod tests {
         assert_eq!(c.apple.origin, "https://amlite.app/");
         assert_eq!(c.engine.python, "python3");
         assert_eq!(c.playback.autoplay, Autoplay::Mix);
+        assert_eq!(c.playback.quality, Quality::High);
         assert!(!c.discord.enabled && !c.lastfm.enabled);
         assert_eq!(c.storefront(), None);
     }
@@ -322,6 +369,21 @@ mod tests {
     }
 
     #[test]
+    fn quality_values() {
+        for (s, q) in [
+            ("high", Quality::High),
+            ("STANDARD", Quality::Standard),
+            (" standard ", Quality::Standard),
+            ("lossless", Quality::High),
+            ("", Quality::High),
+        ] {
+            let c = Config::parse(&format!("[playback]\nquality = \"{s}\"")).unwrap();
+            assert_eq!(c.playback.quality, q, "{s:?}");
+        }
+        assert_eq!(Config::parse("[playback]\nautoplay = \"off\"").unwrap().playback.quality, Quality::High);
+    }
+
+    #[test]
     fn unknown_keys_ignored() {
         let c = Config::parse("[apple]\nstorefront = \"in\"\nfuture_key = 1\n[newsection]\nx=1").unwrap();
         assert_eq!(c.storefront(), Some("in"));
@@ -339,8 +401,10 @@ mod tests {
         c2.discord.enabled = true;
         c2.discord.client_id = "123".into();
         c2.playback.autoplay = Autoplay::Off;
+        c2.playback.quality = Quality::Standard;
         c2.save_to(&path).unwrap();
         assert_eq!(Config::load_from(&path), c2);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("quality = \"standard\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
