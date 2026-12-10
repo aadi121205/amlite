@@ -1,11 +1,30 @@
-.player-bar { padding: 6px 12px; border-top: 1px solid alpha(currentColor, 0.12); }
+/* play bar: a floating island with rounded corners */
+.player-bar {
+  margin: 4px 12px 12px 12px;
+  padding: 6px 10px;
+  border-radius: 18px;
+  border: 1px solid alpha(currentColor, 0.08);
+  box-shadow: 0 6px 18px alpha(black, 0.22), 0 1px 3px alpha(black, 0.12);
+}
+.player-bar .track-title { font-size: 0.85em; }
+.player-bar .track-sub { font-size: 0.78em; }
+.player-bar .time-label { font-size: 0.72em; }
+.player-bar dropdown { font-size: 0.85em; }
+.now-button { padding: 2px 6px 2px 2px; border-radius: 12px; }
 .track-title { font-weight: 600; }
 .track-sub { opacity: 0.65; font-size: 0.9em; }
+/* right-side queue / lyrics panels */
+.side-panel { background-color: var(--sidebar-bg-color); }
+.compact-list > row { min-height: 0; }
+.compact-list > row .title { font-size: 0.9em; }
+.compact-list > row .subtitle { font-size: 0.8em; }
+.browse-section { margin-top: 10px; }
+.genre-chip { padding: 4px 12px; }
 .art { border-radius: 6px; }
 .card-title { font-weight: 600; }
-.lyric { font-size: 1.6em; font-weight: 700; opacity: 0.35; transition: opacity 200ms ease; }
+.lyric { font-size: 1.25em; font-weight: 700; opacity: 0.35; transition: opacity 200ms ease; }
 .lyric.current { opacity: 1.0; }
-.lyric.unsynced { opacity: 0.9; font-size: 1.2em; }
+.lyric.unsynced { opacity: 0.9; font-size: 1.0em; }
 .time-label { font-feature-settings: "tnum"; font-size: 0.85em; opacity: 0.7; }
 .header-art { border-radius: 12px; }
 /* album/playlist cards: square art, text under it, play button revealed on hover/focus */
@@ -33,5 +52,6 @@
 /* sliders */
 scale > trough > highlight { background-color: var(--accent-bg-color); }
 .player-bar { background-color: var(--headerbar-bg-color); }
+.player-bar button.flat:checked { background-color: alpha(var(--accent-bg-color), 0.22); }
 /* the FlowBox child wrapper has no hover/selection look of its own: the card button does */
 flowboxchild.card-child, flowboxchild.card-child:hover, flowboxchild.card-child:selected { background: none; padding: 0; }

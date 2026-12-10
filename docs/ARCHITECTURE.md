@@ -52,6 +52,7 @@ widevine_path = ""            # empty = auto-detect (Chrome, Cider, chromium)
 [playback]
 autoplay = "mix"              # "off" | "apple" | "mix"
 quality = "high"              # "high" (256 kbps AAC) | "standard" (64 kbps AAC); unknown = high
+crossfade = 6                 # seconds of fade between songs, 0 = off; clamped 0–12; missing/invalid = 6
 
 [ui]
 low_memory = true             # GTK cairo renderer: ~50–100 MB less RAM, a bit more CPU
@@ -86,6 +87,7 @@ exactly one response line `{"id":N,"ok":true,"data":...}` or `{"id":N,"ok":false
 | `changeToIndex` | `index` (int, queue index) | `{}` |
 | `setAutoplay` | `on` (bool) — MusicKit's own autoplay ("apple" mode) | `{}` |
 | `setQuality` | `quality`: `high` (256 kbps) \| `standard` (64 kbps) — sets `music.bitrate`; applies from the next item | `{"quality":...}` |
+| `setCrossfade` | `seconds` (number; clamped to 0–12, 0 = off; non-numbers → `ok:false`) | `{"seconds":<applied>}` |
 | `setRepeat` | `mode` 0 none / 1 one / 2 all | `{}` |
 | `setShuffle` | `on` | `{}` |
 | `getQueue` | – | `{"position":int,"items":[Item]}` |
@@ -95,13 +97,13 @@ Engine → Rust unsolicited events (`{"event":...}`):
 
 | event | fields |
 |---|---|
-| `ready` | `authorized` bool, `storefront` string, `version` (MusicKit version), `quality` (`high`\|`standard`, current `music.bitrate`; absent in signed-out mode). Signed-out mode adds `needsToken: true`, `webTokenAllowed` bool |
+| `ready` | `authorized` bool, `storefront` string, `version` (MusicKit version), `quality` (`high`\|`standard`, current `music.bitrate`; absent in signed-out mode), `crossfade` (seconds, float, from `[playback].crossfade`; absent in signed-out mode). Signed-out mode adds `needsToken: true`, `webTokenAllowed` bool |
 | `auth` | `authorized` bool |
 | `state` | `state`: `none`\|`loading`\|`playing`\|`paused`\|`stopped`\|`ended`\|`waiting`\|`seeking`\|`completed` |
 | `time` | `position` (s, float), `duration` (s, float) — at most ~4 Hz |
-| `item` | `item`: Item or null (now playing changed) |
+| `item` | `item`: Item or null (now playing changed; may repeat with the same `id` when more fields became known, see "Item") |
 | `queue` | `position` int, `length` int |
-| `volume` | `value` float |
+| `volume` | `value` float — the user's volume; never changes because of a crossfade |
 | `error` | `message` string, `fatal` bool, optional `code` (`token_rejected`: the cached web token was dropped; sign in again) |
 | `log` | `message` (debug) |
 
@@ -169,6 +171,10 @@ Clarifications of the protocol above (additive, no semantic changes):
 - **Timeouts**: every command is answered within 60 s (`authorize`: 10 min) — a stuck MusicKit
   promise becomes `ok:false "... timed out"`.
 - **Item**: may carry an extra optional `catalogId` (library items, `i.xxx` ids, whose catalog id differs).
+  For library items the real engine looks the catalog songs up (`GET /v1/catalog/{sf}/songs?ids=…`, one
+  request per ≤ 300 new ids, on `queueItemsDidChange` and before answering `getQueue`) and then reports
+  the catalog `albumId`/`artistId`/`url` instead of library ids (`l.…`/`r.…`). If the lookup finishes
+  after the now-playing `item` event, a second `item` event with the same `id` and the catalog ids follows.
   `artworkUrl` has `{c}`/`{f}` normalised to `bb`/`jpg`, leaving only `{w}x{h}`.
 - **State**: MusicKit `stalled` is reported as `waiting`. When the queue runs out, `state` →
   `ended`/`completed` and (mock) `item: null`.
@@ -182,8 +188,23 @@ Clarifications of the protocol above (additive, no semantic changes):
   as preference enums and never select a stream, so the web player can't do Lossless or Dolby Atmos.
   Verified 2026-12-11 (sandbox, signed out, MusicKit 3.2646.0): `configure` with 64 → `music.bitrate`
   64, `setQuality high` → 256 and back.
+- **Crossfade** (`[playback].crossfade` = N s, `setCrossfade`): MusicKit JS has a single player, so
+  there is no overlap: the last min(N, duration/3) s of a track fade out, and after an *automatic*
+  advance the next item fades in over min(N, 3) s (equal-power curve). The page JS multiplies the
+  user's volume onto the `<audio>`/`<video>` elements (MusicKit's `music.volume` reads `element.volume`
+  and turns every `volumechange` into `playbackVolumeDidChange`; the engine filters its own writes, so
+  `volume` events only report the user's volume and are de-duplicated). `cmd volume` sets the user's
+  volume and the fade keeps applying on top of it. The fade is cancelled (element back to user volume)
+  by `pause`/`toggle`→pause/`stop`/`seek` (a seek into the last N s starts a new fade from full volume
+  over what is left; a seek back out restores it), by `next`/`previous`/`changeToIndex`/`setQueue`
+  (the next item then starts at full volume) and at the end of the queue (`completed`). No fade-out with
+  repeat-one; the end of the queue does fade out. A `HTMLMediaElement.prototype.play` hook re-applies
+  the current gain so a fade-in starts silent even though MusicKit re-applies the user's volume to the
+  player when an item starts. Fade ticks: 20 Hz in/near a fade, 4 Hz otherwise, only while playing.
+  The mock implements the same rules (`MockPlayer.effective_volume()`), driven by mock time.
 - **Non-fatal startup error** if no Widevine CDM is found (playback will fail, API still works).
-- Env: `AMLITE_DEBUG=1` (page console → stderr), `AMLITE_ENGINE_GPU=1` (don't pass `--disable-gpu` and don't set the lean Qt env below).
+- Env: `AMLITE_MUSICKIT_URL` (test hook: load MusicKit from this URL instead of Apple's CDN; the tests
+  use a `data:` URL with a stub MusicKit to run the crossfade JS in QtWebEngine), `AMLITE_DEBUG=1` (page console → stderr), `AMLITE_ENGINE_GPU=1` (don't pass `--disable-gpu` and don't set the lean Qt env below).
   Paths honour `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME` (HTTP cache → `~/.cache/amlite/engine-cache`, 32 MiB).
 - `python3 -I engine/engine.py --probe-media` runs the real engine setup (same flags, env, profile,
   origin) on a probe page and prints one JSON line: `mseAac`, `mediaKeys`, `widevine` (CDM produced a
@@ -208,11 +229,29 @@ Clarifications of the protocol above (additive, no semantic changes):
 
 Mock mode: deterministic fake catalog (7 artists, 14 albums, ~110 songs; catalog ids `16…` artists,
 `17…` albums, `18…` songs; library songs `i.<catalogId>`, library albums `l.<albumId>`, library
-playlists `p.Mock0001…`, catalog playlists `pl.mock…`, stations `ra.mock-1`, `ra.mock-2`, `ra.<songId>`).
+playlists `p.Mock0001…`, catalog playlists `pl.mock0000000001…0014`, stations `ra.mock-1`, `ra.mock-2`, `ra.<songId>`).
 Artwork templates point at placehold.co (needs network to render). Implements the API paths the UI
 uses (search, library songs/albums/playlists(+tracks), catalog albums (with tracks)/songs/artists/
 playlists, lyrics TTML, recent played, heavy rotation, similar artists, top songs, recommendations,
 `/v1/me/storefront`); anything else → `ok:false "404 ..."`. `/v1/me/*` → `401` while signed out.
+A query string in `path` (e.g. a `next` href) is merged into `params` (explicit params win).
+Browse endpoints, shaped like Apple's:
+- `GET /v1/catalog/{sf}/charts` — `types` (required; comma list of `songs`,`albums`,`playlists`),
+  `genre` (genre id; `34`/absent = all, a parent genre includes its sub-genres), `limit` (default 20,
+  max 200), `offset`, `chart` (only `most-played`) → `{"results":{"songs":[{"chart":"most-played",
+  "name":"Top Songs","orderId","href","data":[...],"next"?}],"albums":[…"Top Albums"…],
+  "playlists":[…"Top Playlists"…]},"meta":{"results":{"order":[...]}}}` (only requested types).
+- `GET /v1/catalog/{sf}/genres` (optional `ids`) and `/genres/{id}` → `{"data":[{"id":"34","type":"genres",
+  "attributes":{"name":"Music","chartLabel"}}, {"id":"14",…{"name":"Pop","parentId":"34","parentName":"Music"}}…]}`
+  covering every mock genre (Pop 14, Alternative 20 › Indie Rock 1004 / Shoegaze 1238, R&B/Soul 15,
+  Electronic 7 › Synthwave 1239, Dance 17, Singer/Songwriter 10, Folk 1289).
+- Catalog playlists look Apple-curated: `curatorName` "Apple Music", `playlistType` `editorial`
+  (13 of them, incl. two chart playlists `isChart: true`, "Top 25: Mockville"/"Top 100: Global Mock") or
+  `personal-mix` ("Made For You: Discovery Mix"), `description{short,standard}`, `editorialNotes`,
+  artwork, `relationships.curator`; `GET /v1/catalog/{sf}/playlists/{id}` (tracks included) and
+  `/playlists?ids=…`.
+- Mock queue items always use catalog song ids (library `i.…` ids are resolved), so their `albumId`
+  is a catalog album id that `GET /v1/catalog/{sf}/albums/{id}` serves.
 Time advances in real time × `--speed`; repeat/shuffle/autoplay/playNext/playLater behave like MusicKit.
 
 ## Sign-in & developer token sources (2026-12-10)

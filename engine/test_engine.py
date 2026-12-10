@@ -79,6 +79,8 @@ def validate_line(obj):
         check(isinstance(obj.get("version"), str), "ready.version")
         if "quality" in obj:
             check(obj["quality"] in ("high", "standard"), "ready.quality %r" % obj["quality"])
+        if "crossfade" in obj:
+            check(is_num(obj["crossfade"]) and 0 <= obj["crossfade"] <= 12, "ready.crossfade %r" % obj["crossfade"])
     elif ev == "auth":
         check(isinstance(obj.get("authorized"), bool), "auth.authorized")
     elif ev == "state":
@@ -546,6 +548,212 @@ def test_mock_quality():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _import_engine():
+    sys.path.insert(0, HERE)
+    import importlib
+
+    return importlib.import_module("engine")
+
+
+def test_crossfade_config():
+    """[playback].crossfade parsing: missing/invalid -> 6, clamped to 0..12."""
+    import tomllib
+
+    eng = _import_engine()
+    for text, want in (("", 6.0), ("[playback]\ncrossfade = 0", 0.0), ("[playback]\ncrossfade = 2.5", 2.5),
+                       ("[playback]\ncrossfade = 4", 4.0), ("[playback]\ncrossfade = 99", 12.0),
+                       ("[playback]\ncrossfade = -3", 0.0), ('[playback]\ncrossfade = "8"', 6.0),
+                       ("[playback]\ncrossfade = true", 6.0), ("[playback]\ncrossfade = nan", 6.0),
+                       ("[playback]\ncrossfade = inf", 6.0)):
+        got = eng.playback_crossfade(tomllib.loads(text))
+        check(got == want and isinstance(got, float), "playback_crossfade(%r) = %r" % (text, got))
+    check('"crossfade": 3.5' in eng.build_page_html("tok", "", "", None, "high", 3.5), "page config carries crossfade")
+    check('"crossfade": 6.0' in eng.build_page_html("tok", "", "", None), "page default crossfade 6")
+
+
+def test_mock_crossfade_unit():
+    """MockPlayer fade rules, driven tick by tick (in-process, events captured)."""
+    import io
+    import math
+
+    eng = _import_engine()
+    old = eng._proto
+    eng._proto = io.StringIO()
+    try:
+        lib = eng.MockLibrary("us")
+        p = eng.MockPlayer(lib, rng_seed=1)
+        evs = lambda: [json.loads(x) for x in eng._proto.getvalue().splitlines()]
+        sids = list(lib.songs)[:3]
+        p.cmd_volume({"value": 0.5})
+        p.cmd_setQueue({"kind": "songs", "ids": sids})
+        check(p.crossfade == 6.0, "default crossfade")
+        eng._proto.truncate(0)
+        eng._proto.seek(0)
+
+        def run(secs, step=0.05):
+            for _ in range(int(round(secs / step))):
+                p.tick(step)
+
+        d = p.dur()
+        run(d - 10)
+        check(abs(p.effective_volume() - 0.5) < 1e-9, "full volume before the fade window")
+        run(7)  # 3 s left: half way through the 6 s fade-out
+        v = p.effective_volume()
+        check(0.1 < v < 0.45 and p.volume == 0.5, "fading out: effective %.3f, base %.3f" % (v, p.volume))
+        # seek back out of the window restores the volume; seeking into it starts a fresh fade from 1
+        p.cmd_seek({"position": 20})
+        check(p.effective_volume() == 0.5, "seek back restores volume")
+        p.cmd_seek({"position": d - 4})
+        check(p.effective_volume() == 0.5, "seek into the window starts at full volume")
+        run(2)
+        check(p.effective_volume() < 0.45, "then fades over what is left")
+        # pause during the fade -> base volume
+        p.cmd_pause({})
+        check(p.effective_volume() == 0.5, "pause restores volume")
+        p.cmd_play({})
+        run(2.2)  # into the next item (natural advance)
+        check(p.pos == 1, "advanced to the next item")
+        check(p.fade_in and p.effective_volume() < 0.5, "fade-in after a natural advance")
+        run(1.0)
+        mid = p.effective_volume()
+        run(2.5)  # fade-in is min(6, 3) = 3 s long
+        check(0 < mid < 0.5 and p.effective_volume() == 0.5 and not p.fade_in, "fade-in completes (mid %.3f)" % mid)
+        # user skip while fading out: no fade-in on the next item
+        p.cmd_seek({"position": p.dur() - 2})
+        run(1)
+        check(p.effective_volume() < 0.5, "fading again")
+        p.cmd_next({})
+        check(p.pos == 2 and p.effective_volume() == 0.5 and not p.fade_in, "skip: next item at full volume")
+        # repeat one: no fade-out
+        p.cmd_setRepeat({"mode": 1})
+        p.cmd_seek({"position": p.dur() - 3})
+        run(2)
+        check(p.effective_volume() == 0.5, "repeat one does not fade")
+        p.cmd_setRepeat({"mode": 0})
+        # disabled
+        check(p.cmd_setCrossfade({"seconds": 0}) == {"seconds": 0.0}, "setCrossfade 0")
+        p.cmd_seek({"position": p.dur() - 3})
+        run(2)
+        check(p.effective_volume() == 0.5, "crossfade 0 does not fade")
+        check(p.cmd_setCrossfade({"seconds": 30}) == {"seconds": 12.0}, "setCrossfade clamps to 12")
+        check(p.cmd_setCrossfade({"seconds": -1}) == {"seconds": 0.0}, "setCrossfade clamps to 0")
+        for bad in ("5", None, True, float("nan")):
+            try:
+                p.cmd_setCrossfade({"seconds": bad})
+                raise Fail("setCrossfade accepted %r" % (bad,))
+            except eng.ApiError:
+                pass
+        check(not [e for e in evs() if e.get("event") == "volume"], "fading emitted volume events")
+        check(math.isclose(p.volume, 0.5), "base volume untouched")
+    finally:
+        eng._proto = old
+
+
+def test_mock_crossfade():
+    """ready.crossfade from config, setCrossfade over the protocol, no volume events while fading."""
+    tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
+    try:
+        path = os.path.join(tmp, "config.toml")
+        with open(path, "w") as f:
+            f.write("[playback]\ncrossfade = 2.5\n")
+        e = mock_engine("--config", path, "--speed", "100")
+        try:
+            check(e.evs("ready")[0].get("crossfade") == 2.5, "ready.crossfade from config")
+            check(e.ok("setCrossfade", seconds=4) == {"seconds": 4.0}, "setCrossfade echoes")
+            check(e.ok("setCrossfade", seconds=40) == {"seconds": 12.0}, "setCrossfade clamps")
+            r = e.request("setCrossfade", seconds="4")
+            check(not r["ok"] and "seconds" in r["error"], "setCrossfade rejects non-numbers")
+            check(not e.request("setCrossfade")["ok"], "setCrossfade without seconds")
+            e.ok("volume", value=0.4)
+            sids = [s["id"] for s in e.ok("api", path="/v1/catalog/us/search",
+                                          params={"term": "e", "types": "songs", "limit": 2})["results"]["songs"]["data"]]
+            e.drain(0.2)
+            m = e.mark()
+            e.ok("setQueue", kind="songs", ids=sids)
+            e.wait_event("item", lambda x: x["item"] and x["item"]["id"] == sids[1], since=m, timeout=10)
+            e.wait_event("state", lambda x: x["state"] == "completed", since=m, timeout=10)
+            check(not e.evs("volume", m), "volume events while crossfading: %r" % e.evs("volume", m))
+            e.finish()
+        finally:
+            e.kill()
+        for text, want in (("", 6.0), ("[playback]\ncrossfade = 0\n", 0.0), ('[playback]\ncrossfade = "x"\n', 6.0)):
+            with open(path, "w") as f:
+                f.write(text)
+            e = mock_engine("--config", path)
+            try:
+                check(e.evs("ready")[0].get("crossfade") == want, "ready.crossfade for %r" % text)
+                e.finish()
+            finally:
+                e.kill()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_mock_browse_api():
+    """Charts, genres, Apple-curated playlists, album ids on queue items (mock)."""
+    e = mock_engine()
+    try:
+        sf = "{{storefrontId}}"
+        g = e.ok("api", path="/v1/catalog/%s/genres" % sf)["data"]
+        byid = {x["id"]: x for x in g}
+        check(all(x["type"] == "genres" and x["attributes"]["name"] for x in g), "genre shape")
+        check(byid["34"]["attributes"]["name"] == "Music" and byid["14"]["attributes"]["parentId"] == "34", "genre tree")
+        names = {x["attributes"]["name"] for x in g}
+        for s in e.ok("api", path="/v1/me/library/songs", params={"limit": 100})["data"]:
+            check(set(s["attributes"]["genreNames"]) <= names, "genre missing from /genres: %r"
+                  % s["attributes"]["genreNames"])
+        check(e.ok("api", path="/v1/catalog/us/genres/20")["data"][0]["attributes"]["name"] == "Alternative",
+              "single genre")
+
+        ch = e.ok("api", path="/v1/catalog/%s/charts" % sf, params={"types": "songs,albums,playlists", "limit": 5})
+        for t, name in (("songs", "Top Songs"), ("albums", "Top Albums"), ("playlists", "Top Playlists")):
+            lst = ch["results"][t]
+            check(isinstance(lst, list) and lst, "charts.%s is a list of charts" % t)
+            c = lst[0]
+            check(c["chart"] == "most-played" and c["name"] == name and c["href"].startswith("/v1/catalog/us/charts?"),
+                  "chart object %s: %r" % (t, {k: c[k] for k in c if k != "data"}))
+            check(1 <= len(c["data"]) <= 5 and all(x["type"] == t for x in c["data"]), "chart data %s" % t)
+        nxt = ch["results"]["songs"][0]["next"]
+        page2 = e.ok("api", path=nxt)["results"]["songs"][0]["data"]
+        check(page2 and page2[0]["id"] not in {x["id"] for x in ch["results"]["songs"][0]["data"]}, "chart next page")
+        alt = e.ok("api", path="/v1/catalog/us/charts", params={"types": "songs", "genre": "20", "limit": 50})
+        alt_songs = alt["results"]["songs"][0]["data"]
+        check(alt_songs and all({"Alternative", "Indie Rock", "Shoegaze"} & set(x["attributes"]["genreNames"])
+                                for x in alt_songs), "genre-filtered chart")
+        check(set(alt["results"]) == {"songs"}, "only requested types")
+        check(not e.request("api", path="/v1/catalog/us/charts", params={})["ok"], "charts without types")
+
+        pls = ch["results"]["playlists"][0]["data"]
+        ed = e.ok("api", path="/v1/catalog/us/charts", params={"types": "playlists", "limit": 50})
+        ed = ed["results"]["playlists"][0]["data"]
+        check(len(ed) >= 8, "at least 8 editorial playlists, got %d" % len(ed))
+        for pl in ed:
+            a = pl["attributes"]
+            check(a["curatorName"] == "Apple Music" and a["playlistType"] == "editorial", "curated: %r" % a["name"])
+            check(a["description"]["short"] and "{w}x{h}" in a["artwork"]["url"], "description/artwork %r" % a["name"])
+            full = e.ok("api", path="/v1/catalog/%s/playlists/%s" % (sf, pl["id"]), params={"include": "tracks"})
+            tr = full["data"][0]["relationships"]["tracks"]["data"]
+            check(tr and tr[0]["type"] == "songs", "playlist %s tracks" % pl["id"])
+        byids = e.ok("api", path="/v1/catalog/us/playlists", params={"ids": ",".join(x["id"] for x in pls[:3])})
+        check([x["id"] for x in byids["data"]] == [x["id"] for x in pls[:3]], "playlists?ids=")
+
+        lp = e.ok("api", path="/v1/me/library/playlists")["data"]
+        check(len(lp) >= 4 and all(x["type"] == "library-playlists" for x in lp), "library playlists still work")
+
+        # queue items (library album -> i.xxx songs) carry a catalog albumId the album endpoint knows
+        lib_alb = e.ok("api", path="/v1/me/library/albums")["data"][0]["id"]
+        e.ok("setQueue", kind="album", ids=[lib_alb])
+        libsongs = e.ok("api", path="/v1/me/library/songs", params={"limit": 3})["data"]
+        e.ok("playNext", ids=[x["id"] for x in libsongs])
+        for it in e.ok("getQueue")["items"]:
+            check(it.get("albumId") and not it["albumId"].startswith("l."), "catalog albumId on %r" % it["id"])
+            alb = e.ok("api", path="/v1/catalog/%s/albums/%s" % (sf, it["albumId"]))
+            check(alb["data"][0]["id"] == it["albumId"], "album %s resolves" % it["albumId"])
+        e.finish()
+    finally:
+        e.kill()
+
+
 def test_mock_eof_exits():
     e = mock_engine()
     try:
@@ -597,6 +805,163 @@ def test_real_no_token():
             check(not r["ok"] and "disabled" in r["error"], "fetchToken disabled by config: %r" % r)
             check(not os.path.exists(os.path.join(tmp, "home", ".config", "amlite")), "touched real config")
             e.finish(timeout=10)
+        finally:
+            e.kill()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# A tiny stand-in for musickit.js: one queue of fake 8 s songs, time driven by a timer,
+# and volume handled the way MusicKit v3 does it (music.volume reads/writes the <audio>
+# element, element `volumechange` -> playbackVolumeDidChange, the user's volume is
+# re-applied to the player when an item starts). Lets the real page JS (crossfade) run
+# in QtWebEngine without a token, network or DRM.
+STUB_MUSICKIT = r"""
+(function () {
+  const L = {};
+  const PS = {none: 0, loading: 1, playing: 2, paused: 3, stopped: 4, ended: 5, seeking: 6, waiting: 8, completed: 10};
+  const DUR = 8;
+  let audio = null;
+  const inst = {
+    isAuthorized: false, storefrontId: 'us', bitrate: 256, repeatMode: 0, shuffleMode: 0, autoplayEnabled: false,
+    playbackState: 0, currentPlaybackTime: 0, currentPlaybackDuration: 0, nowPlayingItem: null,
+    queue: {items: [], position: -1, get length() { return this.items.length; }},
+    playerVolume: 1,
+    get isPlaying() { return this.playbackState === PS.playing; },
+    get volume() { return audio.volume; },
+    set volume(v) { this.playerVolume = v; audio.volume = v; },
+    addEventListener(n, f) { (L[n] = L[n] || []).push(f); },
+    _emit(n, e) { for (const f of L[n] || []) f(e || {}); },
+    _state(s) { this.playbackState = s; this._emit('playbackStateDidChange', {state: s}); },
+    _go(i) {
+      this.queue.position = i;
+      this.nowPlayingItem = this.queue.items[i];
+      this.currentPlaybackTime = 0; this.currentPlaybackDuration = DUR;
+      audio.volume = this.playerVolume;  // like MusicKit's Object.assign(player, playerState)
+      this._emit('nowPlayingItemDidChange'); this._emit('queuePositionDidChange');
+      this._state(PS.loading);
+      audio.play().catch(() => {});      // no src: rejects, but goes through the page's play hook
+      setTimeout(() => this._state(PS.playing), 100);
+    },
+    async setQueue(o) {
+      this.queue.items = (o.songs || [o.song]).map((id) => id.startsWith('i.')
+        ? {id: id, type: 'library-songs', relationships: {albums: {data: [{id: 'l.9', type: 'library-albums'}]}},
+           attributes: {name: 'Lib ' + id, artistName: 'Stub', albumName: 'Stub Album', durationInMillis: DUR * 1000,
+                        playParams: {id: id, kind: 'song', isLibrary: true, catalogId: id.slice(2)}}}
+        : {id: id, type: 'songs',
+           attributes: {name: 'Song ' + id, artistName: 'Stub', albumName: 'Stub Album', durationInMillis: DUR * 1000,
+                        playParams: {id: id, kind: 'song'}}});
+      this._emit('queueItemsDidChange');
+      this._go(o.startWith || 0);
+    },
+    async play() { if (this.nowPlayingItem) this._state(PS.playing); },
+    async pause() { this._state(PS.paused); },
+    async stop() { this._state(PS.stopped); },
+    async seekToTime(t) { this.currentPlaybackTime = t; this._emit('playbackTimeDidChange'); },
+    async skipToNextItem() { if (this.queue.position + 1 < this.queue.items.length) this._go(this.queue.position + 1); },
+    async skipToPreviousItem() {},
+    api: {music: async (path, opts) => {
+      if (path === '/stub/volume') return {data: {element: audio.volume, music: inst.volume}};
+      if (path === '/v1/catalog/us/songs') {
+        await new Promise((r) => setTimeout(r, 300));  // arrives after the item event
+        return {data: {data: String(opts.ids).split(',').map((c) => ({id: c, type: 'songs',
+          attributes: {name: 'Song ' + c, url: 'https://music.apple.com/us/album/x/55' + c + '?i=' + c},
+          relationships: {albums: {data: [{id: '55' + c, type: 'albums'}]},
+                          artists: {data: [{id: '77' + c, type: 'artists'}]}}}))}};
+      }
+      return {data: {data: []}};
+    }},
+  };
+  setInterval(() => {
+    if (inst.playbackState !== PS.playing) return;
+    inst.currentPlaybackTime += 0.05;
+    if (inst.currentPlaybackTime >= DUR) {
+      if (inst.queue.position + 1 < inst.queue.items.length) inst._go(inst.queue.position + 1);
+      else { inst._state(PS.completed); inst.nowPlayingItem = null; inst._emit('nowPlayingItemDidChange'); }
+      return;
+    }
+    inst._emit('playbackTimeDidChange');
+  }, 50);
+  window.MusicKit = {
+    version: 'stub', PlaybackStates: PS,
+    configure: async () => {
+      audio = document.createElement('audio');
+      audio.id = 'apple-music-player';
+      document.body.appendChild(audio);
+      audio.addEventListener('volumechange', () => inst._emit('playbackVolumeDidChange'));
+      return inst;
+    },
+    getInstance: () => inst,
+  };
+  setTimeout(() => document.dispatchEvent(new Event('musickitloaded')), 0);
+})();
+"""
+
+
+def test_real_crossfade_stub():
+    """Real page JS in QtWebEngine against a stub MusicKit: fade gain on the media element,
+    user volume unchanged in `volume` events, seek out of the window restores the volume."""
+    tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
+    try:
+        env = sandbox_env(tmp, '[apple]\ndeveloper_token = "%s"\nallow_web_token = false\n'
+                               '[playback]\ncrossfade = 2\n' % DUMMY_JWT)
+        env["AMLITE_MUSICKIT_URL"] = "data:text/javascript;base64," + base64.b64encode(
+            STUB_MUSICKIT.encode()).decode()
+        e = Engine([], env=env)
+        try:
+            rd = e.wait_event("ready", timeout=60)
+            check(rd.get("crossfade") == 2, "ready.crossfade %r" % rd)
+            vol = lambda: e.ok("api", path="/stub/volume")
+            check(e.ok("setCrossfade", seconds=3) == {"seconds": 3}, "setCrossfade")
+            check(not e.request("setCrossfade", seconds="3")["ok"], "setCrossfade rejects strings")
+            check(e.ok("setCrossfade", seconds=2) == {"seconds": 2}, "setCrossfade back to 2")
+            m = e.mark()
+            e.ok("volume", value=0.5)
+            e.drain(0.3)
+            check([x["value"] for x in e.evs("volume", m)] == [0.5], "one volume event: %r" % e.evs("volume", m))
+            m = e.mark()
+            e.ok("setQueue", kind="songs", ids=["1", "2"])
+            e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+            check(abs(vol()["element"] - 0.5) < 0.01, "full volume at start")
+            e.wait_event("time", lambda x: x["position"] >= 7.0, since=m, timeout=15)
+            v = vol()
+            check(0.02 < v["element"] < 0.45, "fading out near the end: %r" % v)
+            # seek back out of the fade window -> user volume again
+            m2 = e.mark()
+            e.ok("seek", position=2)
+            e.drain(0.2)
+            check(abs(vol()["element"] - 0.5) < 0.01, "seek back restores the volume")
+            # a volume change during a fade: reported once as the user's volume, fade kept
+            e.wait_event("time", lambda x: x["position"] >= 6.5, since=m2, timeout=15)
+            m3 = e.mark()
+            e.ok("volume", value=0.8)
+            check(vol()["element"] < 0.75, "fade still applied after a volume change: %r" % vol())
+            # natural transition: fade-out, then fade-in on song 2
+            e.wait_event("item", lambda x: x["item"] and x["item"]["id"] == "2", since=m2, timeout=15)
+            v0 = vol()["element"]
+            check(v0 < 0.4, "next item starts faded in from (near) silence: %.3f" % v0)
+            e.drain(2.5)  # fade-in = min(2, 3) s
+            check(abs(vol()["element"] - 0.8) < 0.01, "fade-in completes at the user volume")
+            # pause mid fade-out -> user volume
+            e.wait_event("time", lambda x: x["position"] >= 6.5, since=e.mark(), timeout=15)
+            check(vol()["element"] < 0.75, "fading out the last item")
+            e.ok("pause")
+            check(abs(vol()["element"] - 0.8) < 0.01, "pause restores the volume")
+            e.drain(0.3)
+            check([x["value"] for x in e.evs("volume", m3)] == [0.8], "volume events: %r" % e.evs("volume", m3))
+            check(not e.evs("volume", m) or [x["value"] for x in e.evs("volume", m)] == [0.8],
+                  "no volume events from fading: %r" % e.evs("volume", m))
+            # library songs: catalog albumId/artistId looked up for queue items
+            m = e.mark()
+            e.ok("setQueue", kind="songs", ids=["i.42", "i.43"])
+            it = e.wait_event("item", lambda x: x["item"] and x["item"]["id"] == "i.42", since=m)["item"]
+            check(it.get("catalogId") == "42", "library item catalogId: %r" % it)
+            it2 = e.wait_event("item", lambda x: x["item"] and x["item"].get("albumId") == "5542", since=m, timeout=5)
+            check(it2["item"]["id"] == "i.42" and it2["item"]["artistId"] == "7742", "enriched item: %r" % it2)
+            q = e.ok("getQueue")["items"]
+            check([x.get("albumId") for x in q] == ["5542", "5543"], "getQueue catalog albumIds: %r" % q)
+            e.ok("pause")
+            e.finish(timeout=20)
         finally:
             e.kill()
     finally:
@@ -762,8 +1127,10 @@ def test_token_signing():
 
 SCRATCH = os.environ.get("AMLITE_TEST_TMP") or None
 
-TESTS = [test_token_signing, test_web_token_extract, test_session_file, test_mock_api, test_mock_auth, test_mock_playback, test_mock_auto_advance,
-         test_mock_protocol_errors, test_mock_quality, test_mock_eof_exits, test_real_no_token, test_real_invalid_token]
+TESTS = [test_token_signing, test_web_token_extract, test_session_file, test_crossfade_config, test_mock_api,
+         test_mock_auth, test_mock_playback, test_mock_auto_advance, test_mock_protocol_errors, test_mock_quality,
+         test_mock_crossfade_unit, test_mock_crossfade, test_mock_browse_api, test_mock_eof_exits,
+         test_real_no_token, test_real_crossfade_stub, test_real_invalid_token]
 
 
 def main():

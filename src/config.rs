@@ -30,6 +30,7 @@ widevine_path = ""             # empty = auto-detect (Chrome, Cider, chromium)
 [playback]
 autoplay = "mix"               # "off" | "apple" | "mix"
 quality = "high"               # "high" (256 kbps AAC) | "standard" (64 kbps AAC, data saver)
+crossfade = 6.0                # seconds of fade-out/fade-in between songs, 0 = off (max 12)
 
 [ui]
 low_memory = true              # software (cairo) rendering: ~50-100 MB less RAM, a bit more CPU
@@ -184,11 +185,29 @@ impl fmt::Display for Quality {
 }
 
 /// `[playback]`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackConfig {
     pub autoplay: Autoplay,
     pub quality: Quality,
+    /// Seconds the engine fades out the end of a song and fades in the next; 0 = off, max 12.
+    pub crossfade: f64,
+}
+
+pub const DEFAULT_CROSSFADE: f64 = 6.0;
+pub const MAX_CROSSFADE: f64 = 12.0;
+
+impl Default for PlaybackConfig {
+    fn default() -> Self {
+        PlaybackConfig { autoplay: Autoplay::default(), quality: Quality::default(), crossfade: DEFAULT_CROSSFADE }
+    }
+}
+
+impl PlaybackConfig {
+    /// The crossfade length the engine will use: clamped to 0..=12 s, invalid → default.
+    pub fn crossfade_secs(&self) -> f64 {
+        if self.crossfade.is_finite() { self.crossfade.clamp(0.0, MAX_CROSSFADE) } else { DEFAULT_CROSSFADE }
+    }
 }
 
 /// `[ui]` — window rendering.
@@ -381,6 +400,15 @@ mod tests {
             assert_eq!(c.playback.quality, q, "{s:?}");
         }
         assert_eq!(Config::parse("[playback]\nautoplay = \"off\"").unwrap().playback.quality, Quality::High);
+    }
+
+    #[test]
+    fn crossfade_values() {
+        assert_eq!(Config::parse("").unwrap().playback.crossfade_secs(), DEFAULT_CROSSFADE);
+        assert_eq!(Config::parse("[playback]\ncrossfade = 0.0").unwrap().playback.crossfade_secs(), 0.0);
+        assert_eq!(Config::parse("[playback]\ncrossfade = 3.5").unwrap().playback.crossfade_secs(), 3.5);
+        assert_eq!(Config::parse("[playback]\ncrossfade = 40.0").unwrap().playback.crossfade_secs(), MAX_CROSSFADE);
+        assert_eq!(Config::parse("[playback]\ncrossfade = -2.0").unwrap().playback.crossfade_secs(), 0.0);
     }
 
     #[test]

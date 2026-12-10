@@ -37,6 +37,12 @@ pub fn run(app: Rc<App>, dir: PathBuf) {
         app.navigate("foryou");
         wait(2500).await;
         shot(&app, &dir, "02-foryou");
+        app.navigate("explore");
+        wait(2500).await;
+        shot(&app, &dir, "02b-explore");
+        app.navigate("curated");
+        wait(3000).await;
+        shot(&app, &dir, "02c-curated");
         app.navigate("search");
         app.ui_search("midnight");
         wait(2500).await;
@@ -370,9 +376,8 @@ pub fn run_clicks(app: Rc<App>, dir: PathBuf) {
             ("songs", "list", "Songs"),
             ("albums", "grid", "Albums"),
             ("playlists", "grid", "Playlists"),
-            ("queue", "queue", "Queue"),
-            ("lyrics", "lyrics", "Lyrics"),
-            ("settings", "settings", "Settings"),
+            ("explore", "browse", "Explore"),
+            ("curated", "browse", "Apple Music Playlists"),
             ("search", "search", "Search"),
         ] {
             p.click(&side_row(name)).await;
@@ -606,7 +611,12 @@ pub fn run_clicks(app: Rc<App>, dir: PathBuf) {
             until(15_000, || rows(&list).len() > 2).await;
             p.click(&by_id(&app, "list_play")).await;
             until(5000, || app.queue_len.get() > 2).await;
-            p.click(&side_row("queue")).await;
+            // now playing → the album page of the playing song
+            let album = app.current.borrow().as_ref().map(|t| t.album.clone()).unwrap_or_default();
+            p.click(&by_id(&app, "now_button")).await;
+            let ok = until(15_000, || app.ui_page().as_deref() == Some("list") && label_text(&app, "list_title") == album).await;
+            c.check(ok, format!("now playing click → album {album:?}, page {:?} title {:?}", app.ui_page(), label_text(&app, "list_title")));
+            p.click(&by_id(&app, "queue_toggle")).await;
             let ql = by_id(&app, "queue_list");
             until(3000, || rows(&ql).len() > 2).await;
             wait(300).await;
@@ -617,7 +627,8 @@ pub fn run_clicks(app: Rc<App>, dir: PathBuf) {
                 c.check(ok, format!("queue: row 2 click → position {}", app.queue_pos.get()));
             }
             shot(&app, &dir, "c10-queue");
-            p.click(&side_row("lyrics")).await;
+            p.click(&by_id(&app, "queue_toggle")).await; // close the queue panel
+            p.click(&by_id(&app, "lyrics_toggle")).await;
             let lb = by_id(&app, "lyrics_box");
             let ok = until(5000, || children(&lb).len() > 5).await;
             if ok {
