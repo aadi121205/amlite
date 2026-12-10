@@ -30,6 +30,23 @@ pub struct Engine {
     pub mock_args: RefCell<Vec<String>>,
 }
 
+/// How long the engine gets to quit cleanly (it flushes localStorage/cookies) before it is killed.
+const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait for `child` to exit on its own for up to `grace`, then kill it.
+fn reap(mut child: Child, grace: std::time::Duration) {
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    eprintln!("[engine] did not quit within {grace:?}; killing it");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn engine_script() -> PathBuf {
     if let Ok(p) = std::env::var("AMLITE_ENGINE") {
         return PathBuf::from(p);
@@ -65,10 +82,34 @@ impl Engine {
     }
 
     /// (Re)start the engine process.
+    /// (Re)start the engine. A running engine is asked to quit first and given time to
+    /// flush its profile (login session) to disk before the new one opens the same profile.
     pub fn start(self: &Rc<Self>, python: &str, mock: bool) {
-        self.stop();
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
+        let old = self.detach_child();
+        self.fail_pending("engine restarting");
+        let (this, python) = (self.clone(), python.to_string());
+        glib::spawn_future_local(async move {
+            if let Some(child) = old {
+                let _ = gtk::gio::spawn_blocking(move || reap(child, EXIT_GRACE)).await;
+            }
+            if this.generation.get() == generation {
+                this.spawn_child(&python, mock, generation);
+            }
+        });
+    }
+
+    /// Take the running child, asking it to quit. Returns it so the caller can reap it.
+    fn detach_child(&self) -> Option<Child> {
+        if let Some(mut stdin) = self.stdin.borrow_mut().take() {
+            let _ = writeln!(stdin, "{}", json!({"id": 0, "cmd": "quit"}));
+            let _ = stdin.flush();
+        }
+        self.child.borrow_mut().take()
+    }
+
+    fn spawn_child(self: &Rc<Self>, python: &str, mock: bool, generation: u64) {
 
         let mut cmd = Command::new(python);
         cmd.arg("-I").arg(engine_script());
@@ -150,20 +191,10 @@ impl Engine {
         }
     }
 
+    /// Stop the engine, blocking until it has exited (used at app shutdown).
     pub fn stop(&self) {
-        if let Some(mut stdin) = self.stdin.borrow_mut().take() {
-            let _ = writeln!(stdin, "{}", json!({"id": 0, "cmd": "quit"}));
-        }
-        if let Some(mut child) = self.child.borrow_mut().take() {
-            // Give it a moment to exit cleanly, then kill.
-            for _ in 0..20 {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.detach_child() {
+            reap(child, EXIT_GRACE);
         }
         self.fail_pending("engine stopped");
     }

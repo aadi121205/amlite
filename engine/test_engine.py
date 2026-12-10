@@ -561,6 +561,34 @@ def test_real_no_token():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_session_file():
+    """Saved MusicKit session: 0600, only music.* keys, empty dict deletes it."""
+    sys.path.insert(0, HERE)
+    import importlib
+
+    eng = importlib.import_module("engine")
+    tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
+    old = os.environ.get("XDG_DATA_HOME")
+    try:
+        os.environ["XDG_DATA_HOME"] = tmp
+        eng.save_session({"music.abc.media-user-token": "tok", "music.abc.itua": "us"})
+        path = eng.session_path()
+        check(os.stat(path).st_mode & 0o777 == 0o600, "session file is 0600")
+        check(eng.load_session() == {"music.abc.media-user-token": "tok", "music.abc.itua": "us"}, "round trip")
+        with open(path, "w") as f:
+            f.write('{"music.x": "1", "evil": "2"}')
+        check(eng.load_session() == {"music.x": "1"}, "non-music keys ignored on load")
+        eng.save_session({})
+        check(not os.path.exists(path), "empty session deletes the file")
+        check(eng.load_session() == {}, "missing file -> {}")
+    finally:
+        if old is None:
+            os.environ.pop("XDG_DATA_HOME", None)
+        else:
+            os.environ["XDG_DATA_HOME"] = old
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_web_token_extract():
     """Offline: find the web player's token in HTML or in a referenced JS bundle."""
     sys.path.insert(0, HERE)
@@ -692,7 +720,7 @@ def test_token_signing():
 
 SCRATCH = os.environ.get("AMLITE_TEST_TMP") or None
 
-TESTS = [test_token_signing, test_web_token_extract, test_mock_api, test_mock_auth, test_mock_playback, test_mock_auto_advance,
+TESTS = [test_token_signing, test_web_token_extract, test_session_file, test_mock_api, test_mock_auth, test_mock_playback, test_mock_auto_advance,
          test_mock_protocol_errors, test_mock_eof_exits, test_real_no_token, test_real_invalid_token]
 
 

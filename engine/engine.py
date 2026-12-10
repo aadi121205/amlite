@@ -488,6 +488,17 @@ function post(o) {
 function ev(name, fields) { post(Object.assign({event: name}, fields || {})); }
 function log(m) { ev('log', {message: String(m)}); }
 function fatal(m) { post({internal: 'fatal', message: String(m)}); }
+// MusicKit keeps the signed-in session in localStorage ("music.<id>.media-user-token" etc.).
+// Chromium writes localStorage to disk lazily, so the engine also saves these entries
+// itself (0600 file) and restores them on the next start.
+function persistSession() {
+  const items = {};
+  try {
+    if (music && music.isAuthorized)
+      for (const k of Object.keys(localStorage)) if (k.startsWith('music.')) items[k] = localStorage.getItem(k);
+  } catch (e) {}
+  post({internal: 'persist', items: items});
+}
 
 function errMsg(e) {
   if (e == null) return 'unknown error';
@@ -590,7 +601,7 @@ function wire() {
   on('queuePositionDidChange', () => ev('queue', queueInfo()));
   on('queueItemsDidChange', () => ev('queue', queueInfo()));
   on('playbackVolumeDidChange', () => ev('volume', {value: num(music.volume)}));
-  on('authorizationStatusDidChange', () => ev('auth', {authorized: !!music.isAuthorized}));
+  on('authorizationStatusDidChange', () => { ev('auth', {authorized: !!music.isAuthorized}); setTimeout(persistSession, 0); });
   on('mediaPlaybackError', (e) => ev('error', {message: 'playback error: ' + errMsg(e && (e.error || e)), fatal: false}));
   on('storefrontIdentifierDidChange', () => log('storefront: ' + music.storefrontId));
 }
@@ -613,6 +624,7 @@ async function dispatch(req) {
     }
     case 'authorize': {
       if (!music.isAuthorized) { await music.authorize(); }
+      persistSession();
       post({internal: 'authDone'});
       return {authorized: !!music.isAuthorized};
     }
@@ -704,6 +716,11 @@ async function start() {
   catch (e) { fatal('musickit.js: ' + errMsg(e)); return; }
   log('musickit.js loaded, MusicKit ' + (MusicKit.version || '?'));
   try {
+    // Restore MusicKit's saved session (see persistSession) before it reads localStorage.
+    try {
+      for (const [k, v] of Object.entries(CFG.restore || {}))
+        if (localStorage.getItem(k) === null) localStorage.setItem(k, v);
+    } catch (e) { log('session restore failed: ' + errMsg(e)); }
     const opts = {developerToken: CFG.token, app: {name: 'amlite', build: CFG.build}, suppressErrorDialog: true};
     if (CFG.storefront) opts.storefrontId = CFG.storefront;
     const inst = await withTimeout(MusicKit.configure(opts), 45000, 'MusicKit.configure');
@@ -737,8 +754,39 @@ new QWebChannel(qt.webChannelTransport, (ch) => {
 """
 
 
-def build_page_html(token, storefront, qwebchannel_js):
+def session_path():
+    return os.path.join(data_dir(), "session.json")
+
+
+def load_session():
+    try:
+        with open(session_path()) as f:
+            d = json.load(f)
+        return {str(k): str(v) for k, v in d.items() if str(k).startswith("music.")} if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_session(items):
+    """Write (or, for an empty dict, delete) the saved MusicKit session; 0600."""
+    path = session_path()
+    if not items:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(items, f)
+    os.replace(tmp, path)
+
+
+def build_page_html(token, storefront, qwebchannel_js, restore=None):
     cfg = {
+        "restore": restore or {},
         "token": token,
         "storefront": storefront,
         "build": ENGINE_VERSION,
@@ -1099,6 +1147,12 @@ def run_real(cfg, token, probe=False, source="config"):
             elif internal == "probe":
                 send(obj.get("result"))
                 do_quit()
+            elif internal == "persist":
+                items = obj.get("items") or {}
+                try:
+                    save_session({str(k): str(v) for k, v in items.items()})
+                except Exception as e:
+                    elog("cannot save session:", e)
             elif internal == "authDone":
                 QTimer.singleShot(300, close_popups)
             elif internal is None:
@@ -1182,7 +1236,7 @@ def run_real(cfg, token, probe=False, source="config"):
         page.setHtml(build_probe_html(qwc_js), QUrl(origin))
         QTimer.singleShot(60000, lambda: (send({"error": "probe timed out"}), do_quit()))
     else:
-        page.setHtml(build_page_html(token, storefront, qwc_js), QUrl(origin))
+        page.setHtml(build_page_html(token, storefront, qwc_js, load_session()), QUrl(origin))
     rc = app.exec()
 
     # orderly teardown: pages before profile
@@ -1192,9 +1246,19 @@ def run_real(cfg, token, probe=False, source="config"):
         shiboken6.delete(v)
     if S.opener_view is not None:
         shiboken6.delete(S.opener_view)
+    from PySide6.QtCore import QEventLoop
+
+    def pump(ms):
+        # Let Chromium's storage threads commit (localStorage/cookies are written lazily).
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+
     page.setWebChannel(None)
     shiboken6.delete(page)
+    pump(400)
     shiboken6.delete(profile)
+    pump(400)
     return rc
 
 

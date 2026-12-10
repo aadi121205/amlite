@@ -81,6 +81,20 @@
     - Popup console logs now include the level and the full source URL
     - `QTWEBENGINE_REMOTE_DEBUGGING` works for CDP inspection
   - Tests: engine 10/10; `--probe-media` still reports widevine:true, mseAac:true, aacPlayback ok
+- [x] **Fixed the Apple Music sign-in not being saved**
+  - Root cause: MusicKit keeps the session in localStorage (`music.<id>.media-user-token` etc.), and Chromium writes localStorage to disk lazily
+  - The engine exited with `os._exit` right after teardown, and the app killed it after 0.5 s during the restart that follows sign-in, so nothing ever reached disk
+  - Fix 1: engine teardown pumps the Qt event loop (400 ms after deleting the page, 400 ms after the profile) so storage commits. Verified: a localStorage value written in the engine page is on disk after a protocol quit
+  - Fix 2: engine restarts are async in Rust (`engine.rs`)
+    - The old engine is asked to quit and reaped on a blocking thread for up to 5 s (`EXIT_GRACE`) before the new engine opens the same profile
+    - The UI does not freeze while this happens
+    - App shutdown also waits up to 5 s
+  - Fix 3 (backup): the page sends MusicKit's `music.*` localStorage entries to the engine after sign-in and on every `authorizationStatusDidChange`
+    - The engine writes them to `~/.local/share/amlite/session.json` (mode 0600; deleted on sign-out)
+    - They are restored into localStorage before `MusicKit.configure` on the next start
+    - Restore path verified in a sandbox
+  - Tests: engine 11/11 (new `test_session_file`), 59 Rust tests, clippy 0 warnings, mock sign-in tour and main tour pass
+  - `--probe-media`: widevine true, mseAac true, AAC playback OK. One run timed out and two re-runs passed; it looks flaky under load
 
 ### Memory
 - **Total: about 230 MB** (UI 32 MB + engine 199 MB), with MusicKit loaded on a real token
