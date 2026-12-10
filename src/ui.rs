@@ -34,6 +34,8 @@ struct ListCtx {
     id: String,
     tracks: Vec<TrackInfo>,
     next: Option<String>,
+    /// Page size for "Load more" (Apple's `next` links don't carry the limit).
+    limit: u32,
 }
 
 pub struct Ui {
@@ -130,9 +132,13 @@ pub struct App {
     cur_line: Cell<Option<usize>>,
     // navigation
     list_ctx: RefCell<ListCtx>,
-    grid_next: RefCell<Option<(String, String)>>, // (next path, kind)
-    nav_back: RefCell<Vec<String>>,
+    grid_next: RefCell<Option<(String, u32)>>, // (next path, page size)
+    /// Pages to return to with the back button: (stack page, header title).
+    nav_back: RefCell<Vec<(String, String)>>,
     search_gen: Cell<u64>,
+    /// Bumped whenever the list/grid page is reset, so late API answers for a page the user
+    /// already left are dropped instead of being appended to the new one.
+    page_gen: Cell<u64>,
     // sign-in state machine
     engine_ready: Cell<bool>,
     needs_token: Cell<bool>,
@@ -166,9 +172,27 @@ pub fn split_next(next: &str) -> (String, Value) {
     (path.to_string(), Value::Object(params))
 }
 
+/// Add the page size to a `next` request unless the link already has one.
+fn with_limit((path, mut params): (String, Value), limit: u32) -> (String, Value) {
+    if limit > 0 && params.get("limit").is_none() {
+        params["limit"] = json!(limit.to_string());
+    }
+    (path, params)
+}
+
 fn clear_box(b: &gtk::Box) {
     while let Some(c) = b.first_child() {
         b.remove(&c);
+    }
+}
+
+/// setQueue kind for a playable container resource type.
+fn play_kind(resource_type: &str) -> Option<&'static str> {
+    match resource_type {
+        "albums" | "library-albums" => Some("album"),
+        "playlists" | "library-playlists" => Some("playlist"),
+        "stations" => Some("station"),
+        _ => None,
     }
 }
 
@@ -300,6 +324,7 @@ impl App {
             grid_next: RefCell::new(None),
             nav_back: RefCell::new(Vec::new()),
             search_gen: Cell::new(0),
+            page_gen: Cell::new(0),
             engine_ready: Cell::new(false),
             needs_token: Cell::new(false),
             signin_pending: Cell::new(false),
@@ -321,11 +346,20 @@ impl App {
         if let Ok(args) = std::env::var("AMLITE_MOCK_ARGS") {
             *this.engine.mock_args.borrow_mut() = args.split_whitespace().map(String::from).collect();
         }
+        let env_on = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
+        let tour = std::env::var("AMLITE_TOUR").ok();
+        if tour.is_some() && (env_on("AMLITE_TOUR_REAL") || env_on("AMLITE_TOUR_CLICKS")) {
+            this.engine.record.set(true);
+            // Real account: never start playback or change anything (one stream per account).
+            this.engine.dry_run.set(env_on("AMLITE_TOUR_REAL"));
+        }
         this.start_mpris();
         this.start_engine();
         this.ui.window.present();
-        if let Ok(dir) = std::env::var("AMLITE_TOUR") {
-            if std::env::var("AMLITE_TOUR_SIGNIN").is_ok_and(|v| !v.is_empty()) {
+        if let Some(dir) = tour {
+            if this.engine.record.get() {
+                crate::tour::run_clicks(this.clone(), dir.into());
+            } else if env_on("AMLITE_TOUR_SIGNIN") {
                 crate::tour::run_signin(this.clone(), dir.into());
             } else {
                 crate::tour::run(this.clone(), dir.into());
@@ -344,6 +378,7 @@ impl App {
     }
 
     pub fn toast(&self, msg: &str) {
+        eprintln!("[toast] {msg}");
         self.ui.toasts.add_toast(adw::Toast::new(msg));
     }
 
@@ -441,19 +476,29 @@ impl App {
 
         // Sidebar navigation
         let t = self.clone();
+        // Rows are activatable (window.blp): a click or Enter emits row-activated. Selection alone
+        // (e.g. keyboard arrows, or navigate() highlighting the row) doesn't navigate.
         ui.sidebar_list.connect_row_activated(move |_, row| {
-            t.nav_back.borrow_mut().clear();
             t.navigate(row.widget_name().as_str());
-            t.ui.split.set_show_content(true);
+        });
+        // "Library" heading above the first library row.
+        ui.sidebar_list.set_header_func(|row, _| {
+            if row.widget_name() == "recently-added" {
+                let l = gtk::Label::builder()
+                    .label("Library")
+                    .xalign(0.0)
+                    .margin_start(12)
+                    .margin_top(12)
+                    .margin_bottom(3)
+                    .css_classes(["heading", "dim-label"])
+                    .build();
+                row.set_header(Some(&l));
+            } else {
+                row.set_header(None::<&gtk::Widget>);
+            }
         });
         let t = self.clone();
-        ui.back_button.connect_clicked(move |_| {
-            let prev = t.nav_back.borrow_mut().pop();
-            if let Some(p) = prev {
-                t.ui.stack.set_visible_child_name(&p);
-            }
-            t.ui.back_button.set_visible(!t.nav_back.borrow().is_empty());
-        });
+        ui.back_button.connect_clicked(move |_| t.go_back());
 
         let t = self.clone();
         ui.account_button.connect_clicked(move |_| t.authorize());
@@ -962,6 +1007,7 @@ impl App {
     // ───────────────────────────── navigation ─────────────────────────────
 
     pub fn navigate(self: &Rc<Self>, page: &str) {
+        self.nav_back.borrow_mut().clear();
         self.ui.back_button.set_visible(false);
         self.ui.account_button.set_visible(!self.authorized.get() && !self.signin_pending.get());
         let mut i = 0;
@@ -974,10 +1020,13 @@ impl App {
             }
             i += 1;
         }
+        // Collapsed (narrow) layout: show the page, not the sidebar.
+        self.ui.split.set_show_content(true);
         let title = match page {
             "search" => "Search",
             "foryou" => "For You",
             "recent" => "Recently Played",
+            "recently-added" => "Recently Added",
             "songs" => "Songs",
             "albums" => "Albums",
             "playlists" => "Playlists",
@@ -1003,10 +1052,15 @@ impl App {
                 "/v1/me/recent/played/tracks",
                 json!({"limit": 30, "types": "songs,library-songs"}),
             ),
+            "recently-added" => self.open_grid(
+                "Recently Added",
+                "/v1/me/library/recently-added",
+                json!({"limit": 25}),
+            ),
             "songs" => self.open_songs_list("Songs", "/v1/me/library/songs", json!({"limit": 100})),
-            "albums" => self.open_grid("Albums", "/v1/me/library/albums", json!({"limit": 100}), "albums"),
+            "albums" => self.open_grid("Albums", "/v1/me/library/albums", json!({"limit": 100})),
             "playlists" => {
-                self.open_grid("Playlists", "/v1/me/library/playlists", json!({"limit": 100}), "playlists")
+                self.open_grid("Playlists", "/v1/me/library/playlists", json!({"limit": 100}))
             }
             "queue" => {
                 self.ui.stack.set_visible_child_name("queue");
@@ -1028,9 +1082,19 @@ impl App {
     /// Remember the current page so the back button can return to it.
     fn push_nav(&self) {
         if let Some(cur) = self.ui.stack.visible_child_name() {
-            self.nav_back.borrow_mut().push(cur.to_string());
+            let title = self.ui.content_page.title().to_string();
+            self.nav_back.borrow_mut().push((cur.to_string(), title));
             self.ui.back_button.set_visible(true);
         }
+    }
+
+    pub fn go_back(&self) {
+        let prev = self.nav_back.borrow_mut().pop();
+        if let Some((page, title)) = prev {
+            self.ui.stack.set_visible_child_name(&page);
+            self.ui.content_page.set_title(&title);
+        }
+        self.ui.back_button.set_visible(!self.nav_back.borrow().is_empty());
     }
 
     // ───────────────────────────── rows & cards ─────────────────────────────
@@ -1084,8 +1148,16 @@ impl App {
         row
     }
 
-    /// Card for an album / playlist / station / artist resource.
-    fn card(self: &Rc<Self>, r: &Value, caption: Option<&str>) -> gtk::Widget {
+    /// Card for an album / playlist / station / artist resource: square artwork with the
+    /// title and subtitle under it. Clicking opens it; the round button that appears over the
+    /// artwork on hover (or keyboard focus) plays it.
+    ///
+    /// Returned as a non-focusable `FlowBoxChild`, so focus and clicks go straight to the card's
+    /// own buttons instead of the FlowBox child wrapper.
+    fn card(self: &Rc<Self>, r: &Value, caption: Option<&str>) -> gtk::FlowBoxChild {
+        const ART: i32 = 160;
+        const PAD: i32 = 6; // .card-open padding (style.css)
+        const PLAY: i32 = 40;
         let a = &r["attributes"];
         let name = a["name"].as_str().unwrap_or("Untitled").to_string();
         let sub = caption
@@ -1094,34 +1166,99 @@ impl App {
             .or_else(|| a["curatorName"].as_str().map(String::from))
             .unwrap_or_default();
         let art_url = a.pointer("/artwork/url").and_then(Value::as_str).unwrap_or("");
-        let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let pic = gtk::Image::builder()
-            .pixel_size(150)
+
+        // Artwork: a fixed square placeholder measures the size; the picture is overlaid on it
+        // (so its natural size can't stretch the card) and cover-cropped + clipped to rounded corners.
+        let art_box = gtk::Overlay::builder().halign(gtk::Align::Start).build();
+        let spacer = gtk::Box::builder().width_request(ART).height_request(ART).build();
+        art_box.set_child(Some(&spacer));
+        let pic = gtk::Picture::builder()
+            .content_fit(gtk::ContentFit::Cover)
+            .can_shrink(true)
             .overflow(gtk::Overflow::Hidden)
             .css_classes(["card-art"])
             .build();
-        art::load(&pic, &art::sized(art_url, 300));
+        art::load_picture(&pic, &art::sized(art_url, 320));
+        art_box.add_overlay(&pic);
+
+        // Labels are as wide as the artwork, never wider (max-width-chars 1 = no natural width).
         let title = gtk::Label::builder()
             .label(&name)
             .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .lines(2)
             .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(18)
+            .max_width_chars(1)
+            .width_request(ART)
             .css_classes(["card-title"])
             .build();
         let subtitle = gtk::Label::builder()
             .label(&sub)
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(18)
+            .max_width_chars(1)
+            .width_request(ART)
             .css_classes(["track-sub"])
             .build();
-        vbox.append(&pic);
+        let vbox = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).build();
+        vbox.append(&art_box);
         vbox.append(&title);
         vbox.append(&subtitle);
-        let btn = gtk::Button::builder().child(&vbox).css_classes(["flat"]).build();
+        let open = gtk::Button::builder()
+            .child(&vbox)
+            .valign(gtk::Align::Start)
+            .css_classes(["flat", "card-open"])
+            .tooltip_text(&name)
+            .build();
         let (t, res) = (self.clone(), r.clone());
-        btn.connect_clicked(move |_| t.open_resource(&res));
-        btn.upcast()
+        open.connect_clicked(move |_| t.open_resource(&res));
+
+        // Card = overlay so the play button is a sibling of the open button, not nested in it:
+        // its click never reaches the open button.
+        let card = gtk::Overlay::builder()
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Start)
+            .css_classes(["album-card"])
+            .build();
+        card.set_child(Some(&open));
+        card.set_widget_name(r["type"].as_str().unwrap_or("")); // lets the click tour pick cards by type
+        if play_kind(r["type"].as_str().unwrap_or("")).is_some() {
+            let play = gtk::Button::builder()
+                .icon_name("media-playback-start-symbolic")
+                .tooltip_text("Play")
+                .halign(gtk::Align::Start)
+                .valign(gtk::Align::Start)
+                .margin_start(PAD + ART - PLAY - 8)
+                .margin_top(PAD + ART - PLAY - 8)
+                .width_request(PLAY)
+                .height_request(PLAY)
+                .css_classes(["circular", "suggested-action", "card-play"])
+                .build();
+            play.update_property(&[gtk::accessible::Property::Label(&format!("Play {name}"))]);
+            let (t, res) = (self.clone(), r.clone());
+            play.connect_clicked(move |_| t.play_resource(&res));
+            card.add_overlay(&play);
+        }
+        gtk::FlowBoxChild::builder().child(&card).focusable(false).css_classes(["card-child"]).build()
+    }
+
+    /// Start playing an album / playlist / station resource right away.
+    pub fn play_resource(self: &Rc<Self>, r: &Value) {
+        let id = r["id"].as_str().unwrap_or("").to_string();
+        let ty = r["type"].as_str().unwrap_or("");
+        let name = r.pointer("/attributes/name").and_then(Value::as_str).unwrap_or("").to_string();
+        let Some(kind) = play_kind(ty).filter(|_| !id.is_empty()) else {
+            return self.toast(&format!("Can't play {ty}"));
+        };
+        self.toast(&format!("Playing {name}"));
+        let t = self.clone();
+        glib::spawn_future_local(async move {
+            let cmd = json!({"cmd": "setQueue", "kind": kind, "ids": [id], "shuffle": false});
+            if let Err(e) = t.engine.request(cmd).await {
+                t.toast(&format!("Couldn't play {name}: {e}"));
+            }
+        });
     }
 
     fn open_resource(self: &Rc<Self>, r: &Value) {
@@ -1132,7 +1269,8 @@ impl App {
             "library-albums" => self.open_container("album", &id, true),
             "playlists" => self.open_container("playlist", &id, false),
             "library-playlists" => self.open_container("playlist", &id, true),
-            "stations" => self.engine.send(json!({"cmd": "setQueue", "kind": "station", "ids": [id]})),
+            // A station has no track list to show: opening it plays it.
+            "stations" => self.play_resource(r),
             "artists" => {
                 self.push_nav();
                 self.open_songs_list(
@@ -1141,13 +1279,20 @@ impl App {
                     json!({"limit": 20}),
                 );
             }
-            other => self.toast(&format!("Can't open {other}")),
+            other => self.toast(&format!("Can't open “{name}” ({other})")),
         }
     }
 
     // ───────────────────────────── list page ─────────────────────────────
 
+    fn new_page(&self) -> u64 {
+        self.page_gen.set(self.page_gen.get() + 1);
+        self.page_gen.get()
+    }
+
     fn reset_list(&self, title: &str, subtitle: &str, art_url: &str) {
+        self.new_page();
+        self.ui.content_page.set_title(title);
         self.ui.list_title.set_label(title);
         self.ui.list_subtitle.set_label(subtitle);
         self.ui.list_art.set_visible(!art_url.is_empty());
@@ -1171,22 +1316,41 @@ impl App {
 
     fn open_songs_list(self: &Rc<Self>, title: &str, path: &str, params: Value) {
         self.reset_list(title, "", "");
-        *self.list_ctx.borrow_mut() = ListCtx { kind: "songs".into(), ..Default::default() };
-        let (this, path) = (self.clone(), path.to_string());
+        let limit = params["limit"].as_u64().unwrap_or(25) as u32;
+        *self.list_ctx.borrow_mut() = ListCtx { kind: "songs".into(), limit, ..Default::default() };
+        let (this, path, page) = (self.clone(), path.to_string(), self.page_gen.get());
         glib::spawn_future_local(async move {
-            match this.engine.api(&path, params).await {
+            let res = this.engine.api(&path, params).await;
+            if this.page_gen.get() != page {
+                return;
+            }
+            match res {
                 Ok(v) => this.fill_list_from(&v),
-                Err(e) => this.toast(&format!("Couldn't load: {e}")),
+                Err(e) => this.list_failed(&format!("Couldn't load: {e}")),
             }
         });
     }
 
+    /// Show a load error on the list page itself and as a toast.
+    fn list_failed(&self, msg: &str) {
+        if self.list_ctx.borrow().tracks.is_empty() {
+            self.ui.list_subtitle.set_label(msg);
+        }
+        self.toast(msg);
+    }
+
     fn fill_list_from(self: &Rc<Self>, v: &Value) {
+        // Albums/playlists keep music videos: row index must equal the container's queue index.
+        let container = self.list_ctx.borrow().kind != "songs";
         let tracks: Vec<TrackInfo> = v["data"]
             .as_array()
             .map(|a| {
                 a.iter()
-                    .filter(|r| matches!(r["type"].as_str(), Some("songs" | "library-songs")))
+                    .filter(|r| match r["type"].as_str() {
+                        Some("songs" | "library-songs") => true,
+                        Some("music-videos" | "library-music-videos") => container,
+                        _ => false,
+                    })
                     .map(TrackInfo::from_resource)
                     .collect()
             })
@@ -1197,19 +1361,29 @@ impl App {
         self.list_ctx.borrow_mut().next = next;
         let n = self.list_ctx.borrow().tracks.len();
         if self.list_ctx.borrow().kind == "songs" {
-            self.ui.list_subtitle.set_label(&format!("{n} songs"));
+            self.ui.list_subtitle.set_label(&if n == 0 { "Nothing here yet".to_string() } else { format!("{n} songs") });
+        } else if n == 0 {
+            self.toast("No playable tracks here");
         }
     }
 
     fn list_load_more(self: &Rc<Self>) {
         let Some(next) = self.list_ctx.borrow_mut().next.take() else { return };
         self.ui.list_more.set_visible(false);
-        let (path, params) = split_next(&next);
-        let this = self.clone();
+        let (path, params) = with_limit(split_next(&next), self.list_ctx.borrow().limit);
+        let (this, page) = (self.clone(), self.page_gen.get());
         glib::spawn_future_local(async move {
-            match this.engine.api(&path, params).await {
+            let res = this.engine.api(&path, params).await;
+            if this.page_gen.get() != page {
+                return;
+            }
+            match res {
                 Ok(v) => this.fill_list_from(&v),
-                Err(e) => this.toast(&format!("Couldn't load more: {e}")),
+                Err(e) => {
+                    this.toast(&format!("Couldn't load more: {e}"));
+                    this.list_ctx.borrow_mut().next = Some(next);
+                    this.ui.list_more.set_visible(true);
+                }
             }
         });
     }
@@ -1217,7 +1391,7 @@ impl App {
     fn open_container(self: &Rc<Self>, kind: &str, id: &str, library: bool) {
         self.push_nav();
         self.reset_list("Loading…", "", "");
-        *self.list_ctx.borrow_mut() = ListCtx { kind: kind.into(), id: id.into(), ..Default::default() };
+        *self.list_ctx.borrow_mut() = ListCtx { kind: kind.into(), id: id.into(), limit: 100, ..Default::default() };
         let plural = if kind == "album" { "albums" } else { "playlists" };
         let path = if library {
             format!("/v1/me/library/{plural}/{id}")
@@ -1226,10 +1400,18 @@ impl App {
         };
         let this = self.clone();
         let library_tracks = library.then(|| format!("/v1/me/library/{plural}/{id}/tracks"));
+        let (kind2, page) = (kind.to_string(), self.page_gen.get());
         glib::spawn_future_local(async move {
-            let v = match this.engine.api(&path, json!({"include": "tracks"})).await {
+            let res = this.engine.api(&path, json!({"include": "tracks"})).await;
+            if this.page_gen.get() != page {
+                return; // the user went elsewhere meanwhile
+            }
+            let v = match res {
                 Ok(v) => v,
-                Err(e) => return this.toast(&format!("Couldn't open: {e}")),
+                Err(e) => {
+                    this.ui.list_title.set_label("Couldn't open");
+                    return this.list_failed(&format!("Couldn't open {kind2}: {e}"));
+                }
             };
             let r = &v["data"][0];
             let a = &r["attributes"];
@@ -1239,18 +1421,26 @@ impl App {
                 .next()
                 .unwrap_or("")
                 .to_string();
-            this.ui.list_title.set_label(a["name"].as_str().unwrap_or(""));
+            let name = a["name"].as_str().unwrap_or("");
+            this.ui.list_title.set_label(name);
+            this.ui.content_page.set_title(name);
             this.ui.list_subtitle.set_label(&sub);
             let art_url = a.pointer("/artwork/url").and_then(Value::as_str).unwrap_or("");
             this.ui.list_art.set_visible(!art_url.is_empty());
             art::load(&this.ui.list_art, &art::sized(art_url, 320));
             if let Some(tp) = library_tracks {
-                match this.engine.api(&tp, json!({"limit": 100})).await {
+                let res = this.engine.api(&tp, json!({"limit": 100})).await;
+                if this.page_gen.get() != page {
+                    return;
+                }
+                match res {
                     Ok(tv) => this.fill_list_from(&tv),
-                    Err(e) => this.toast(&format!("Couldn't load tracks: {e}")),
+                    Err(e) => this.list_failed(&format!("Couldn't load tracks: {e}")),
                 }
             } else if let Some(rel) = r.pointer("/relationships/tracks") {
                 this.fill_list_from(rel);
+            } else {
+                this.list_failed("Apple Music returned no tracks for this");
             }
         });
     }
@@ -1258,7 +1448,7 @@ impl App {
     pub fn play_list_ctx(self: &Rc<Self>, index: usize, shuffle: bool) {
         let ctx = self.list_ctx.borrow().clone();
         if ctx.tracks.is_empty() {
-            return;
+            return self.toast("Nothing to play yet");
         }
         self.ui.shuffle_button.set_active(shuffle);
         let cmd = if ctx.kind == "album" || ctx.kind == "playlist" {
@@ -1275,58 +1465,98 @@ impl App {
 
     // ───────────────────────────── grid page ─────────────────────────────
 
-    fn open_grid(self: &Rc<Self>, title: &str, path: &str, params: Value, kind: &str) {
+    fn reset_grid(&self, title: &str) -> u64 {
         self.ui.grid_title.set_label(title);
         self.ui.grid_flow.remove_all();
         self.ui.grid_more.set_visible(false);
         self.ui.stack.set_visible_child_name("grid");
-        let (this, path, kind) = (self.clone(), path.to_string(), kind.to_string());
+        self.new_page()
+    }
+
+    fn open_grid(self: &Rc<Self>, title: &str, path: &str, params: Value) {
+        let page = self.reset_grid(title);
+        let limit = params["limit"].as_u64().unwrap_or(25) as u32;
+        let (this, path) = (self.clone(), path.to_string());
         glib::spawn_future_local(async move {
-            match this.engine.api(&path, params).await {
-                Ok(v) => this.fill_grid(&v, &kind),
-                Err(e) => this.toast(&format!("Couldn't load: {e}")),
+            let res = this.engine.api(&path, params).await;
+            if this.page_gen.get() != page {
+                return;
+            }
+            match res {
+                Ok(v) => this.fill_grid(&v, limit),
+                Err(e) => this.grid_message(&format!("Couldn't load: {e}")),
             }
         });
     }
 
-    fn fill_grid(self: &Rc<Self>, v: &Value, kind: &str) {
+    /// Empty-state / error text in the grid (and a toast for errors).
+    fn grid_message(&self, msg: &str) {
+        if self.ui.grid_flow.first_child().is_none() {
+            let l = gtk::Label::builder().label(msg).wrap(true).css_classes(["dim-label"]).build();
+            self.ui.grid_flow.append(&gtk::FlowBoxChild::builder().child(&l).focusable(false).build());
+        }
+        if msg.starts_with("Couldn't") {
+            self.toast(msg);
+        }
+    }
+
+    fn fill_grid(self: &Rc<Self>, v: &Value, limit: u32) {
         for r in v["data"].as_array().into_iter().flatten() {
             self.ui.grid_flow.append(&self.card(r, None));
         }
+        if self.ui.grid_flow.first_child().is_none() {
+            self.grid_message("Nothing here yet");
+        }
         let next = v["next"].as_str().map(String::from);
         self.ui.grid_more.set_visible(next.is_some());
-        *self.grid_next.borrow_mut() = next.map(|n| (n, kind.to_string()));
+        *self.grid_next.borrow_mut() = next.map(|n| (n, limit));
     }
 
     fn grid_load_more(self: &Rc<Self>) {
-        let Some((next, kind)) = self.grid_next.borrow_mut().take() else { return };
+        let Some((next, limit)) = self.grid_next.borrow_mut().take() else { return };
         self.ui.grid_more.set_visible(false);
-        let (path, params) = split_next(&next);
-        let this = self.clone();
+        let (path, params) = with_limit(split_next(&next), limit);
+        let (this, page) = (self.clone(), self.page_gen.get());
         glib::spawn_future_local(async move {
-            match this.engine.api(&path, params).await {
-                Ok(v) => this.fill_grid(&v, &kind),
-                Err(e) => this.toast(&format!("Couldn't load more: {e}")),
+            let res = this.engine.api(&path, params).await;
+            if this.page_gen.get() != page {
+                return;
+            }
+            match res {
+                Ok(v) => this.fill_grid(&v, limit),
+                Err(e) => {
+                    this.toast(&format!("Couldn't load more: {e}"));
+                    this.ui.grid_more.set_visible(true);
+                    *this.grid_next.borrow_mut() = Some((next, limit));
+                }
             }
         });
     }
 
     fn open_for_you(self: &Rc<Self>) {
-        self.ui.grid_title.set_label("For You");
-        self.ui.grid_flow.remove_all();
-        self.ui.grid_more.set_visible(false);
-        self.ui.stack.set_visible_child_name("grid");
+        let page = self.reset_grid("For You");
         let this = self.clone();
         glib::spawn_future_local(async move {
             let mut seen = std::collections::HashSet::new();
-            if let Ok(v) = this.engine.api("/v1/me/history/heavy-rotation", json!({"limit": 10})).await {
-                for r in v["data"].as_array().into_iter().flatten() {
-                    if seen.insert(r["id"].as_str().unwrap_or("").to_string()) {
-                        this.ui.grid_flow.append(&this.card(r, Some("On repeat")));
+            let res = this.engine.api("/v1/me/history/heavy-rotation", json!({"limit": 10})).await;
+            if this.page_gen.get() != page {
+                return;
+            }
+            match res {
+                Ok(v) => {
+                    for r in v["data"].as_array().into_iter().flatten() {
+                        if seen.insert(r["id"].as_str().unwrap_or("").to_string()) {
+                            this.ui.grid_flow.append(&this.card(r, Some("On repeat")));
+                        }
                     }
                 }
+                Err(e) => this.toast(&format!("Couldn't load heavy rotation: {e}")),
             }
-            match this.engine.api("/v1/me/recommendations", json!({"limit": 10})).await {
+            let res = this.engine.api("/v1/me/recommendations", json!({"limit": 10})).await;
+            if this.page_gen.get() != page {
+                return;
+            }
+            match res {
                 Ok(v) => {
                     for rec in v["data"].as_array().into_iter().flatten() {
                         let section = rec
@@ -1342,6 +1572,9 @@ impl App {
                     }
                 }
                 Err(e) => this.toast(&format!("Couldn't load recommendations: {e}")),
+            }
+            if this.ui.grid_flow.first_child().is_none() {
+                this.grid_message("No recommendations yet");
             }
         });
     }
@@ -1420,7 +1653,10 @@ impl App {
     pub fn refresh_queue(self: &Rc<Self>) {
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let Ok(v) = this.engine.request(json!({"cmd": "getQueue"})).await else { return };
+            let v = match this.engine.request(json!({"cmd": "getQueue"})).await {
+                Ok(v) => v,
+                Err(e) => return this.toast(&format!("Couldn't read the queue: {e}")),
+            };
             this.ui.queue_list.remove_all();
             let pos = v["position"].as_i64().unwrap_or(-1);
             for (i, it) in v["items"].as_array().into_iter().flatten().enumerate() {

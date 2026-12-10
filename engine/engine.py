@@ -1689,6 +1689,25 @@ def mock_api(lib, path, params, authorized):
         return _page([lib.lib_album_res(a) for a in lib.lib_album_ids], params, path)
     if path == "/v1/me/library/playlists":
         return _page([lib.lib_playlist_res(p) for p in lib.library_playlists], params, path)
+    mm = re.fullmatch(r"/v1/me/library/albums/l\.([^/]+)(/tracks)?", path)
+    if mm:
+        alid = mm.group(1)
+        if alid not in lib.lib_album_ids:
+            raise ApiError("404 Not Found: library album l.%s" % alid)
+        owned = set(lib.lib_song_ids)
+        tracks = [lib.lib_song_res(s) for s in lib.album_tracks[alid] if s in owned]
+        if mm.group(2):
+            return _page(tracks, params, path, 100, 100)
+        r = lib.lib_album_res(alid)
+        if "tracks" in str(params.get("include", "")):
+            r["relationships"] = {"tracks": {"href": path + "/tracks", "data": tracks}}
+        return {"data": [r]}
+    if path == "/v1/me/library/recently-added":
+        # Like Apple: library albums/playlists mixed with catalog albums, at most 25 per page.
+        items = [lib.lib_album_res(a) for a in lib.lib_album_ids[:6]] + \
+                [lib.lib_playlist_res(p) for p in lib.library_playlists] + \
+                [lib.album_res(a) for a in list(lib.albums)[-4:]]
+        return _page(items, params, path, 10, 25)
     mm = re.fullmatch(r"/v1/me/library/playlists/([^/]+)(/tracks)?", path)
     if mm:
         pid = mm.group(1)

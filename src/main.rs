@@ -38,6 +38,20 @@ fn main() -> gtk::glib::ExitCode {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        // Dark-only overrides, swapped in/out as the system colour scheme changes.
+        let dark = gtk::CssProvider::new();
+        dark.load_from_resource("/io/github/amlite/style-dark.css");
+        let apply = move |sm: &adw::StyleManager| {
+            let display = gdk::Display::default().expect("display");
+            if sm.is_dark() {
+                gtk::style_context_add_provider_for_display(&display, &dark, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+            } else {
+                gtk::style_context_remove_provider_for_display(&display, &dark);
+            }
+        };
+        let sm = adw::StyleManager::default();
+        apply(&sm);
+        sm.connect_dark_notify(apply);
     });
 
     let s = state.clone();

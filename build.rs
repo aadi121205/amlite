@@ -22,6 +22,7 @@ fn main() {
     assert!(status.success(), "blueprint-compiler failed");
     println!("cargo:rerun-if-changed=data/amlite.gresource.xml");
     println!("cargo:rerun-if-changed=data/style.css");
+    println!("cargo:rerun-if-changed=data/style-dark.css");
     glib_build_tools::compile_resources(
         &[ui_out.to_str().unwrap(), "data"],
         "data/amlite.gresource.xml",

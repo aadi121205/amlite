@@ -1,0 +1,12 @@
+/* Dark mode only (loaded by main.rs while AdwStyleManager is dark): deeper, cool-tinted backgrounds. */
+:root {
+  --accent-color: #78aeed;
+  --window-bg-color: #1a1c22;
+  --view-bg-color: #17191e;
+  --headerbar-bg-color: #1f222a;
+  --sidebar-bg-color: #1f222a;
+  --secondary-sidebar-bg-color: #1c1f26;
+  --card-bg-color: rgb(255 255 255 / 5%);
+  --popover-bg-color: #262a33;
+  --dialog-bg-color: #22252d;
+}

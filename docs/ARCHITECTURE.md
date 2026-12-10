@@ -298,3 +298,18 @@ After a successful sign-in the app restarts the engine once: Apple's sign-in pag
 
 Never run tests that play audio on the user's real account (Apple allows one stream per
 account); real-data UI checks use a copy of the session in a sandbox and read-only calls.
+## UI testing (headless)
+
+`scripts/headless-tour.sh <dir> [WxH]` runs the app in a private headless mutter + D-Bus session.
+- default: mock page tour (screenshots); `AMLITE_TOUR_SIGNIN=1 AMLITE_MOCK_ARGS=--no-token`: sign-in flow.
+- `AMLITE_TOUR_CLICKS=1`: click tour (`src/tour.rs` `run_clicks`) with **real pointer events** injected
+  through mutter's `org.gnome.Mutter.RemoteDesktop` (relative motion, calibrated on the window's motion
+  events; the target must be what `pick()` finds at that point). Checks every sidebar row, cards (open +
+  hover play button), track rows, row menu, back, Load more, For You, search, queue and lyrics; prints
+  `[tour] PASS/FAIL` lines.
+- `AMLITE_TOUR_REAL=1` with `XDG_{CONFIG,DATA,CACHE}_HOME` pointing at a *copy* of a signed-in profile:
+  the same click tour on a real account, engine in dry-run (`Engine::dry_run`): only `api`/`getQueue`/`quit`
+  are sent; playback, queue and sign-in commands are logged and answered `{}` (one stream per account).
+
+Mock also serves `/v1/me/library/recently-added` (library albums/playlists + catalog albums, max 25)
+and `/v1/me/library/albums/l.<id>` (`include=tracks`, `/tracks`).

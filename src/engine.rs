@@ -28,6 +28,17 @@ pub struct Engine {
     generation: Cell<u64>,
     /// Extra args for the mock engine (used by the screenshot tour).
     pub mock_args: RefCell<Vec<String>>,
+    /// Test aids (click tour): with `record`, every command that isn't read-only is appended
+    /// to `sent`. With `dry_run` (real-data tour) such commands (playback, queue, sign-in) are
+    /// not sent at all and are answered with `{}`, so a test can't touch the user's stream.
+    pub record: Cell<bool>,
+    pub dry_run: Cell<bool>,
+    pub sent: RefCell<Vec<Value>>,
+}
+
+/// Commands that never change playback or account state.
+fn read_only(cmd: &Value) -> bool {
+    matches!(cmd["cmd"].as_str(), Some("api" | "getQueue" | "quit"))
 }
 
 /// How long the engine gets to quit cleanly (it flushes localStorage/cookies) before it is killed.
@@ -77,6 +88,9 @@ impl Engine {
             events_tx,
             generation: Cell::new(0),
             mock_args: RefCell::new(Vec::new()),
+            record: Cell::new(false),
+            dry_run: Cell::new(false),
+            sent: RefCell::new(Vec::new()),
         });
         (e, events_rx)
     }
@@ -201,6 +215,13 @@ impl Engine {
 
     /// Send a command and await its response.
     pub async fn request(&self, mut cmd: Value) -> Result<Value, String> {
+        if (self.record.get() || self.dry_run.get()) && !read_only(&cmd) {
+            self.sent.borrow_mut().push(cmd.clone());
+            if self.dry_run.get() {
+                eprintln!("[tour] dry-run, not sent: {cmd}");
+                return Ok(json!({}));
+            }
+        }
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         cmd["id"] = json!(id);
