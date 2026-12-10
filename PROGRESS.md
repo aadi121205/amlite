@@ -48,13 +48,33 @@
   - Widevine + MSE AAC re-verified with `engine.py --probe-media`
 - [x] Tests: 59 Rust tests, 10/10 engine tests (new: web token extraction, signed-out mode); clippy: 0 warnings
 
+## 2026-12-11
+
+### Done
+- [x] **Fixed the blank Apple sign-in popup and the engine memory blowup**
+  - Root cause: the engine page is windowless, so Chromium gave MusicKit's `window.open()` sign-in popup a 0×0 viewport
+  - Apple's sign-in iframe rendered blank, and the broken layout pushed the engine to about 830–1000 MB
+  - Fix: a 1×1 `QWebEngineView` that is never shown is attached to the engine page when sign-in starts
+  - Apple's sign-in form now renders, and the popup adds about 95 MB instead of about 880 MB
+- [x] After a successful sign-in the engine restarts, which frees the sign-in page's memory and reloads the saved session
+- [x] Low-memory (cairo) UI rendering is now the default (`[ui] low_memory = true`)
+  - UI uses 32 MB instead of 76–134 MB
+  - Costs about 3× UI CPU while switching pages; negligible when idle
+- [x] Debug aids
+  - `AMLITE_DEBUG=1` logs the popup URL host/path
+  - `AMLITE_POPUP_SHOT=<prefix>` saves popup screenshots
+- [x] Tests: 59 Rust, 10/10 engine, clippy 0 warnings, mock sign-in tour passes
+
 ### Memory
-- UI process: 76 MB PSS by default, 28 MB with low-memory rendering (measured headless)
-- Engine: about 195 MB PSS, single process (was about 289 MB)
+- **Total: about 230 MB** (UI 32 MB + engine 199 MB), with MusicKit loaded on a real token
+- For comparison, Cider on the same machine: about 511 MB (233 MB resident + 278 MB swapped)
+- UI process: 32 MB by default (low-memory cairo rendering); 76–134 MB with the GPU renderer
+- Engine: about 199 MB PSS, single process (was about 289 MB before the 2026-12-10 optimisation pass). The sign-in popup adds about 95 MB, which is freed when the engine restarts after sign-in
 
 ### Unverified until a real Apple ID sign-in
 - [ ] Actual DRM audio playback
-- [x] Apple ID login popup loads (idmsa.apple.com). A full sign-in hasn't been done yet
+- [x] Apple ID login popup renders Apple's sign-in form (idmsa.apple.com)
+- [ ] Full sign-in completed by the user
 - [ ] Item mapping on real data
 
 ### Next

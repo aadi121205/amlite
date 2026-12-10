@@ -31,7 +31,7 @@ widevine_path = ""             # empty = auto-detect (Chrome, Cider, chromium)
 autoplay = "mix"               # "off" | "apple" | "mix"
 
 [ui]
-low_memory = false             # software (cairo) rendering: ~50 MB less RAM, more CPU
+low_memory = true              # software (cairo) rendering: ~50-100 MB less RAM, a bit more CPU
 
 [discord]
 enabled = false
@@ -146,11 +146,17 @@ pub struct PlaybackConfig {
 }
 
 /// `[ui]` — window rendering.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     /// Use GTK's cairo (software) renderer instead of GL/Vulkan: much less RAM, more CPU.
     pub low_memory: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        UiConfig { low_memory: true }
+    }
 }
 
 /// `[discord]` — rich presence.

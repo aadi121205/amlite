@@ -603,8 +603,16 @@ impl App {
             t.signin_pending.set(false);
             match res {
                 Ok(v) if v["authorized"].as_bool().unwrap_or(false) => {
-                    t.set_authorized(true);
                     t.toast("Signed in to Apple Music");
+                    if t.mock {
+                        t.set_authorized(true);
+                    } else {
+                        // Apple's sign-in page leaves ~100 MB behind in the engine; a fresh
+                        // engine reloads the saved session without it.
+                        t.authorized.set(false);
+                        t.start_engine();
+                        t.show_busy("Finishing sign-in…", "Reloading Apple Music with your account");
+                    }
                 }
                 Ok(_) => t.signin_failed("the sign-in window was closed"),
                 Err(e) => t.signin_failed(&e),

@@ -845,7 +845,7 @@ _LEAN_FLAGS = [
 
 
 def engine_flags(widevine, gpu=False):
-    flags = list(_BASE_FLAGS) + list(_LEAN_FLAGS)
+    flags = list(_BASE_FLAGS) + ([] if os.environ.get("AMLITE_ENGINE_MULTI") else list(_LEAN_FLAGS))
     if not gpu:
         flags.append("--disable-gpu")
     if widevine:
@@ -964,6 +964,7 @@ def run_real(cfg, token, probe=False, source="config"):
         fatal = None
         pending = []
         popups = []
+        opener_view = None
         quitting = False
 
     S = State()
@@ -1023,6 +1024,16 @@ def run_real(cfg, token, probe=False, source="config"):
         pg.loadFinished.connect(lambda ok, pg=pg: event(
             "log", message="login page %s: %s" % ("loaded" if ok else "failed", pg.url().host())))
         S.popups.append(view)
+        if os.environ.get("AMLITE_DEBUG"):
+            pg.urlChanged.connect(lambda u: elog("popup url:", u.host() + u.path()))
+        shot = os.environ.get("AMLITE_POPUP_SHOT")
+        if shot:  # debug: save what the login window actually renders
+            for i, ms in enumerate((5000, 12000, 25000)):
+                QTimer.singleShot(ms, lambda i=i, v=view: v.grab().save("%s-%d.png" % (shot, i)))
+            js = ("JSON.stringify({url: location.host + location.pathname, text: document.body ? document.body.innerText.slice(0, 160) : null,"
+                  " els: document.querySelectorAll('*').length, iframes: [...document.querySelectorAll('iframe')].map(f => [f.src.slice(0, 60), f.offsetWidth, f.offsetHeight, getComputedStyle(f).visibility]),"
+                  " vis: document.body && getComputedStyle(document.body).visibility, opacity: document.body && getComputedStyle(document.body).opacity, opener: !!window.opener})")
+            QTimer.singleShot(12000, lambda p=pg: p.runJavaScript(js, 0, lambda r: elog("popup dom:", r)))
         view.show()
         view.raise_()
         event("log", message="login window opened")
@@ -1067,7 +1078,19 @@ def run_real(cfg, token, probe=False, source="config"):
     channel.registerObject("bridge", bridge)
     page.setWebChannel(channel)
 
+    def ensure_opener_view():
+        # Chromium sizes a window.open() popup from its opener's view; with a viewless
+        # (windowless) opener the popup gets a 0x0 viewport and Apple's sign-in iframe
+        # renders blank. A never-shown 1x1 view fixes it without showing anything.
+        if S.opener_view is None:
+            S.opener_view = QWebEngineView()
+            S.opener_view.setPage(page)
+            S.opener_view.resize(1, 1)
+            page.setVisible(True)
+
     def forward(req):
+        if req.get("cmd") == "authorize":
+            ensure_opener_view()
         page.runJavaScript("window.__amlite_cmd(%s)" % json.dumps(req))
 
     def on_load(ok):
@@ -1134,6 +1157,8 @@ def run_real(cfg, token, probe=False, source="config"):
 
     for v in list(S.popups):
         shiboken6.delete(v)
+    if S.opener_view is not None:
+        shiboken6.delete(S.opener_view)
     page.setWebChannel(None)
     shiboken6.delete(page)
     shiboken6.delete(profile)
