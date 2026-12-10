@@ -1515,9 +1515,12 @@ class MockPlayer:
             return
         if at_next:
             self.queue[self.pos + 1:self.pos + 1] = songs
+            cur = self.queue[self.pos]
+            at = self.orig.index(cur) + 1 if cur in self.orig else len(self.orig)
+            self.orig[at:at] = songs
         else:
             self.queue += songs
-        self.orig += songs
+            self.orig += songs
         self.emit_queue()
 
     def cmd_playNext(self, req):

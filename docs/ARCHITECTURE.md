@@ -129,3 +129,39 @@ Engine logs go to stderr only; stdout is protocol only.
   exposes metadata incl. `xesam:asText` lyrics line if available; forwards
   Play/Pause/PlayPause/Next/Previous/Seek/SetPosition/Volume as an `MprisCmd` over async_channel.
 - `TrackInfo` (in `src/model.rs`): `{id,name,artist,album,artwork_url,duration_ms,isrc,genres,artist_id,album_id}` with `from_item(&serde_json::Value)`.
+
+## Engine implementation notes (engine/engine.py)
+
+Run: `python3 -I engine/engine.py` (real) or `python3 -I engine/engine.py --mock [--speed N] [--unauthorized]`.
+Tests: `python3 -I engine/test_engine.py [-k name]` (`AMLITE_SKIP_REAL=1` skips QtWebEngine tests).
+
+Clarifications of the protocol above (additive, no semantic changes):
+
+- **Startup ordering**: requests sent before `ready` are queued and answered once MusicKit is
+  configured. The real engine validates the developer token with one `GET /v1/storefronts/{sf}`
+  before `ready`; `ready` is followed by a `volume` event with the current volume.
+- **Fatal errors** (no token, config parse error, musickit.js unreachable, token rejected,
+  renderer crash): engine emits `{"event":"error","fatal":true,...}` once, then **stays alive**,
+  answering every request (including queued ones) with `ok:false` and the fatal message.
+  It exits (code 0) on `quit`, stdin EOF, or SIGTERM/SIGINT. Rust should restart it after a config change.
+- **Malformed input**: a line that isn't JSON, or lacks an integer `id`, yields a non-fatal
+  `error` event (no response possible). Unknown `cmd` → `ok:false`.
+- **Timeouts**: every command is answered within 60 s (`authorize`: 10 min) — a stuck MusicKit
+  promise becomes `ok:false "... timed out"`.
+- **Item**: may carry an extra optional `catalogId` (library items, `i.xxx` ids, whose catalog id differs).
+  `artworkUrl` has `{c}`/`{f}` normalised to `bb`/`jpg`, leaving only `{w}x{h}`.
+- **State**: MusicKit `stalled` is reported as `waiting`. When the queue runs out, `state` →
+  `ended`/`completed` and (mock) `item: null`.
+- **Non-fatal startup error** if no Widevine CDM is found (playback will fail, API still works).
+- Env: `AMLITE_DEBUG=1` (page console → stderr), `AMLITE_ENGINE_GPU=1` (don't pass `--disable-gpu`).
+  Paths honour `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME` (HTTP cache → `~/.cache/amlite/engine-cache`, 32 MiB).
+- stdout is a private dup of fd 1; fd 1 itself is redirected to stderr so native libraries can't corrupt the stream.
+
+Mock mode: deterministic fake catalog (7 artists, 14 albums, ~110 songs; catalog ids `16…` artists,
+`17…` albums, `18…` songs; library songs `i.<catalogId>`, library albums `l.<albumId>`, library
+playlists `p.Mock0001…`, catalog playlists `pl.mock…`, stations `ra.mock-1`, `ra.mock-2`, `ra.<songId>`).
+Artwork templates point at placehold.co (needs network to render). Implements the API paths the UI
+uses (search, library songs/albums/playlists(+tracks), catalog albums (with tracks)/songs/artists/
+playlists, lyrics TTML, recent played, heavy rotation, similar artists, top songs, recommendations,
+`/v1/me/storefront`); anything else → `ok:false "404 ..."`. `/v1/me/*` → `401` while signed out.
+Time advances in real time × `--speed`; repeat/shuffle/autoplay/playNext/playLater behave like MusicKit.
