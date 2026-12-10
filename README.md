@@ -49,7 +49,23 @@ scripts/install.sh --uninstall
 ```
 
 `apt` pulls in the runtime dependencies (GTK4, libadwaita and the PySide6 QtWebEngine
-modules). Prebuilt `.deb` files are attached to the GitHub releases.
+modules). Prebuilt `.deb` files are attached to the
+[GitHub releases](https://github.com/aadi121205/amlite/releases):
+
+```sh
+sudo apt install ./amlite_0.1.0_amd64.deb
+```
+
+### Portable binary
+
+Each release also has `amlite-<ver>-x86_64-linux.tar.gz`, a prebuilt binary plus the
+engine. It needs GTK4 >= 4.18, libadwaita >= 1.7 and python3 with PySide6 QtWebEngine.
+
+```sh
+tar xzf amlite-0.1.0-x86_64-linux.tar.gz
+amlite-0.1.0-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
+amlite-0.1.0-x86_64-linux/install.sh --uninstall
+```
 
 **Widevine:** the engine needs the Widevine CDM for DRM playback. Installing Google
 Chrome provides it, and amlite also finds Cider's copy. Otherwise set
@@ -68,6 +84,8 @@ sudo apt install cargo libgtk-4-dev libadwaita-1-dev blueprint-compiler libdbus-
 cargo run --release           # normal mode
 cargo run -- --mock           # try the UI with fake data, no Apple account needed
 scripts/build-deb.sh          # build dist/amlite_<ver>_<arch>.deb
+scripts/build-tarball.sh      # build dist/amlite-<ver>-<arch>-linux.tar.gz
+scripts/container-build.sh    # build both in a clean Ubuntu 26.04 podman container and test-install
 ```
 
 ## How it works
@@ -121,4 +139,5 @@ files are readable only by you. Never commit or share them.
 
 ## License
 
-TBD.
+amlite is free software, released under the [GNU General Public License v3.0 or
+later](LICENSE).

@@ -16,6 +16,7 @@ install -Dm644 data/amlite.desktop                  "$PKG/usr/share/applications
 install -Dm644 data/icons/amlite.svg                "$PKG/usr/share/icons/hicolor/scalable/apps/amlite.svg"
 install -Dm644 README.md                            "$PKG/usr/share/doc/amlite/README.md"
 install -Dm644 docs/ARCHITECTURE.md                 "$PKG/usr/share/doc/amlite/ARCHITECTURE.md"
+install -Dm644 LICENSE                              "$PKG/usr/share/doc/amlite/copyright"
 
 # Shared-library dependencies of the binary, computed by dpkg-shlibdeps.
 mkdir -p "$STAGE/debian"
