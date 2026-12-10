@@ -6,6 +6,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
 ARCH=$(dpkg --print-architecture)
+# Debian versions: a pre-release uses ~ so it sorts before the final (0.1.0~beta.1 < 0.1.0).
+VERSION=${VERSION/-/\~}
 cargo build --release
 STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
 PKG="$STAGE/amlite"
@@ -38,7 +40,7 @@ Suggests: google-chrome-stable
 Section: sound
 Priority: optional
 Homepage: https://github.com/aadi121205/amlite
-Description: lightweight native Apple Music client
+Description: lightweight native Apple Music client (beta)
  amlite is a GTK4/libadwaita Apple Music client written in Rust. Playback runs
  in a small, windowless QtWebEngine engine (MusicKit JS + the system Widevine
  CDM, e.g. from Google Chrome), so there is no Electron and no visible browser.
