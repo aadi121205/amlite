@@ -64,6 +64,23 @@
   - `AMLITE_DEBUG=1` logs the popup URL host/path
   - `AMLITE_POPUP_SHOT=<prefix>` saves popup screenshots
 - [x] Tests: 59 Rust, 10/10 engine, clippy 0 warnings, mock sign-in tour passes
+- [x] **Fixed Apple sign-in hanging after the e-mail step**
+  - Root cause: QtWebEngine exposes WebAuthn, but three checks never settle:
+    - `PublicKeyCredential.isConditionalMediationAvailable()`
+    - `isUserVerifyingPlatformAuthenticatorAvailable()`
+    - `getClientCapabilities()`
+  - Apple's sign-in widget waits on these before setting up `usernamePasswordFlow`
+  - After the e-mail step it then threw `Cannot read properties of undefined (reading 'trigger')`. The spinner never stopped and the page stayed half-built
+  - Fix: `engine/engine.py` injects `NO_WEBAUTHN_JS` into every frame (a `QWebEngineScript` at DocumentCreation, main world, subframes included)
+  - It hides `PublicKeyCredential` and makes `navigator.credentials.get/create` reject, so Apple falls back to the normal password flow
+  - Verified through the DevTools protocol with a fake account and real key events:
+    - federate 200 → signin/init 200 → password field shown → signin/complete 401 with Apple's normal "Check the account information" message
+    - So the full SRP password path works. A real account goes on to 2FA, which only the user can complete
+  - Debug aids (env-gated):
+    - `AMLITE_POPUP_SCRIPT=<js file>` runs JS in the login popup
+    - Popup console logs now include the level and the full source URL
+    - `QTWEBENGINE_REMOTE_DEBUGGING` works for CDP inspection
+  - Tests: engine 10/10; `--probe-media` still reports widevine:true, mseAac:true, aacPlayback ok
 
 ### Memory
 - **Total: about 230 MB** (UI 32 MB + engine 199 MB), with MusicKit loaded on a real token
@@ -72,9 +89,11 @@
 - Engine: about 199 MB PSS, single process (was about 289 MB before the 2026-12-10 optimisation pass). The sign-in popup adds about 95 MB, which is freed when the engine restarts after sign-in
 
 ### Unverified until a real Apple ID sign-in
-- [ ] Actual DRM audio playback
 - [x] Apple ID login popup renders Apple's sign-in form (idmsa.apple.com)
-- [ ] Full sign-in completed by the user
+- [x] Login reaches the password and 2FA steps
+- [ ] Full sign-in completed by the user (2FA)
+- [ ] Session persists across the engine restart after sign-in
+- [ ] Actual DRM audio playback
 - [ ] Item mapping on real data
 
 ### Next

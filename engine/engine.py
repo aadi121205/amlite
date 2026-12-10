@@ -900,6 +900,21 @@ def setup_engine_env(cfg, environ=None):
     return widevine
 
 
+NO_WEBAUTHN_JS = r"""
+(() => {
+  try {
+    for (const k of ['PublicKeyCredential', 'AuthenticatorAttestationResponse', 'AuthenticatorAssertionResponse'])
+      Object.defineProperty(window, k, {value: undefined, configurable: true, writable: true});
+    const c = navigator.credentials;
+    if (c) {
+      const nope = () => Promise.reject(new DOMException('Passkeys are not supported in amlite', 'NotSupportedError'));
+      for (const m of ['get', 'create']) Object.defineProperty(c, m, {value: nope, configurable: true});
+    }
+  } catch (e) {}
+})();
+"""
+
+
 def run_real(cfg, token, probe=False, source="config"):
     apple = cfg.get("apple") or {}
     origin = str(apple.get("origin") or DEFAULT_ORIGIN).strip() or DEFAULT_ORIGIN
@@ -939,6 +954,17 @@ def run_real(cfg, token, probe=False, source="config"):
     profile.setSpellCheckEnabled(False)
     # Present as plain Chrome; Apple's sign-in page is picky about unknown browsers.
     profile.setHttpUserAgent(re.sub(r"\s*QtWebEngine/\S+", "", profile.httpUserAgent()))
+    # QtWebEngine exposes WebAuthn, but its availability checks never settle. Apple's
+    # sign-in awaits them before wiring up the password flow, so it hangs after the
+    # e-mail step. Hide passkeys in every frame: Apple then uses the password flow.
+    from PySide6.QtWebEngineCore import QWebEngineScript
+    no_webauthn = QWebEngineScript()
+    no_webauthn.setName("amlite-no-webauthn")
+    no_webauthn.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+    no_webauthn.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+    no_webauthn.setRunsOnSubFrames(True)
+    no_webauthn.setSourceCode(NO_WEBAUTHN_JS)
+    profile.scripts().insert(no_webauthn)
     st = profile.settings()
     A = QWebEngineSettings.WebAttribute
     st.setAttribute(A.PlaybackRequiresUserGesture, False)
@@ -948,8 +974,10 @@ def run_real(cfg, token, probe=False, source="config"):
     st.setAttribute(A.ScrollAnimatorEnabled, False)
     st.setAttribute(A.JavascriptCanAccessClipboard, False)
     st.setAttribute(A.ErrorPageEnabled, False)
-    for attr in ("WebGLEnabled", "Accelerated2dCanvasEnabled", "PdfViewerEnabled",
-                 "AutoLoadIconsForPage", "TouchIconsEnabled", "DnsPrefetchEnabled"):
+    off = ["PdfViewerEnabled", "AutoLoadIconsForPage", "TouchIconsEnabled", "DnsPrefetchEnabled"]
+    if os.environ.get("AMLITE_ENGINE_NO_WEBGL"):  # experiment knob
+        off += ["WebGLEnabled", "Accelerated2dCanvasEnabled"]
+    for attr in off:
         if hasattr(A, attr):
             st.setAttribute(getattr(A, attr), False)
 
@@ -1012,7 +1040,7 @@ def run_real(cfg, token, probe=False, source="config"):
             return open_popup()
 
         def javaScriptConsoleMessage(self, level, msg, line, src):
-            dlog("popup console:", msg)
+            dlog("popup console[%s] %s:%s:" % (int(level.value) if hasattr(level, "value") else level, (src or "")[:200], line), msg[:300])
 
     def open_popup():
         view = PopupView()
@@ -1034,6 +1062,11 @@ def run_real(cfg, token, probe=False, source="config"):
                   " els: document.querySelectorAll('*').length, iframes: [...document.querySelectorAll('iframe')].map(f => [f.src.slice(0, 60), f.offsetWidth, f.offsetHeight, getComputedStyle(f).visibility]),"
                   " vis: document.body && getComputedStyle(document.body).visibility, opacity: document.body && getComputedStyle(document.body).opacity, opener: !!window.opener})")
             QTimer.singleShot(12000, lambda p=pg: p.runJavaScript(js, 0, lambda r: elog("popup dom:", r)))
+        script = os.environ.get("AMLITE_POPUP_SCRIPT")
+        if script:  # debug: drive the login page (e.g. type a test address) after it settles
+            with open(script) as f:
+                src = f.read()
+            QTimer.singleShot(14000, lambda p=pg: p.runJavaScript(src, 0, lambda r: elog("popup script:", r)))
         view.show()
         view.raise_()
         event("log", message="login window opened")
