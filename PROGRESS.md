@@ -117,12 +117,31 @@
   - MusicKit web has no Lossless or Atmos (verified from the musickit.js source)
 - [x] Tests: 63 Rust, engine 12/12, clippy 0 warnings, UI tour OK
 
-### In progress (separate branch, not merged yet)
-- [ ] Fix for clicks and the sidebar
-- [ ] Recently Added
-- [ ] Play button that appears when hovering over a card
-- [ ] Square cards
-- [ ] Blue accent theme
+### Done (UI polish, merged from fix/ui)
+- [x] Sidebar clicks fixed (root cause: `Adw.ActionRow` is not activatable by default, so clicks only selected the row)
+- [x] Recently Added page
+- [x] Every click gives visible feedback, and errors show toasts
+- [x] Square 160 px cards with the text under the art, and a play button on hover
+- [x] Blue accent theme with deeper, cool-tinted dark backgrounds (`data/style-dark.css`)
+- [x] Pointer-click tours
+  - `AMLITE_TOUR_CLICKS`: mock mode, 55/55
+  - `AMLITE_TOUR_REAL`: real account, read-only, 56/56
+
+### Done (packaging and docs)
+- [x] `scripts/build-deb.sh` builds `dist/amlite_0.1.0_amd64.deb`
+  - Dependencies from dpkg-shlibdeps, plus the PySide6 QtWebEngine packages
+  - Contents: stripped binary, engine, desktop file, icon, docs
+- [x] `scripts/install.sh` installs the newest .deb with `sudo apt install` (also `--rebuild`, `--uninstall`)
+- [x] App icon (`data/icons/amlite.svg`)
+- [x] Portable binary tarball (`scripts/build-tarball.sh`) and a podman clean-room build (`scripts/container-build.sh`)
+- [x] Licensed under GPL-3.0-or-later
+- [x] README rewritten
+  - Covers features, installing via .deb/apt, a config table, and development/testing
+- [x] ARCHITECTURE.md gained sections on session persistence, sign-in popup quirks, MPRIS/TrayLyric, packaging and testing
+- [x] **Release v0.1.0** published on GitHub with the .deb
+- [x] Tests on merged main
+  - 63 Rust tests; engine 12/12 (one network-dependent real test is occasionally flaky); clippy 0 warnings
+  - Screenshot tour 10/10, sign-in tour OK, click tour 55/55
 
 ### Memory
 - **Total: about 230 MB** (UI 32 MB + engine 199 MB), with MusicKit loaded on a real token
@@ -141,4 +160,5 @@
 
 ### Next
 - [x] User completes a real Apple ID sign-in and plays a song (first real DRM playback test)
-- [ ] Packaging (.desktop / install script)
+- [x] Packaging (.deb, install script, release)
+- [ ] Real-world feedback from the user
