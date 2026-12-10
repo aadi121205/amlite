@@ -1,26 +1,18 @@
-//! End-to-end MPRIS test on the real session bus (skipped if there is none).
-//! Uses a unique bus name (`org.mpris.MediaPlayer2.amlite.test<pid>`) so it doesn't
-//! clash with a running amlite, and checks the name is released at the end.
+//! End-to-end MPRIS test on a private `dbus-daemon` (skipped if there is none), so it
+//! never touches the user's real session bus. Checks properties, the order of
+//! signals on a track change (`Metadata` then `Seeked(0)`), jump detection,
+//! `xesam:asText` = full lyrics, Shuffle/LoopStatus both ways, and name release.
 
-use std::process::Command;
+mod common;
+
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use amlite::model::TrackInfo;
 use amlite::mpris::{Mpris, MprisCmd};
-use gtk::glib;
-
-async fn sh(args: Vec<String>) -> String {
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let out = Command::new(&args[0]).args(&args[1..]).output();
-        let s = match out {
-            Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
-            Err(e) => format!("spawn error: {e}"),
-        };
-        let _ = tx.send_blocking(s);
-    });
-    rx.recv().await.unwrap()
-}
+use common::{PrivateBus, settle, sh, wait_until};
+use gtk::{gio, glib};
 
 fn gdbus_call(dest: &str, method: &str, extra: &[&str]) -> Vec<String> {
     let mut v: Vec<String> = ["gdbus", "call", "--session", "--dest", dest, "--object-path", "/org/mpris/MediaPlayer2", "--method", method]
@@ -29,6 +21,14 @@ fn gdbus_call(dest: &str, method: &str, extra: &[&str]) -> Vec<String> {
         .collect();
     v.extend(extra.iter().map(|s| s.to_string()));
     v
+}
+
+async fn get(name: &str, prop: &str) -> String {
+    sh(gdbus_call(name, "org.freedesktop.DBus.Properties.Get", &["org.mpris.MediaPlayer2.Player", prop])).await
+}
+
+async fn set(name: &str, prop: &str, value: &str) -> String {
+    sh(gdbus_call(name, "org.freedesktop.DBus.Properties.Set", &["org.mpris.MediaPlayer2.Player", prop, value])).await
 }
 
 async fn expect_cmd(rx: &async_channel::Receiver<MprisCmd>) -> MprisCmd {
@@ -56,35 +56,59 @@ async fn name_has_owner(name: &str) -> bool {
 }
 
 #[test]
-fn mpris_on_session_bus() {
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() || Command::new("gdbus").arg("help").output().is_err() {
-        eprintln!("no session bus / gdbus; skipping");
+fn mpris_on_private_bus() {
+    let Some(_bus) = PrivateBus::start() else {
+        eprintln!("no dbus-daemon / gdbus; skipping");
         return;
-    }
+    };
     let ctx = glib::MainContext::new();
     ctx.with_thread_default(|| ctx.block_on(run())).unwrap();
 }
 
-async fn run() {
-    let suffix = format!("amlite.test{}", std::process::id());
-    let name = format!("org.mpris.MediaPlayer2.{suffix}");
-    let (tx, rx) = async_channel::unbounded();
-    let mpris = Mpris::start_with_suffix(&suffix, tx).await.expect("start mpris");
-
-    let t = TrackInfo {
-        id: "1440818588".into(),
-        name: "Test & Song".into(),
+fn track(id: &str, name: &str, ms: u64) -> TrackInfo {
+    TrackInfo {
+        id: id.into(),
+        name: name.into(),
         artist: "Test Artist".into(),
         album: "Test Album".into(),
         artwork_url: "https://example.invalid/{w}x{h}bb.jpg".into(),
-        duration_ms: 200_000,
+        duration_ms: ms,
         ..Default::default()
+    }
+}
+
+async fn run() {
+    let suffix = "amlite.test";
+    let name = format!("org.mpris.MediaPlayer2.{suffix}");
+    let (tx, rx) = async_channel::unbounded();
+    let mpris = Mpris::start_with_suffix(suffix, tx).await.expect("start mpris");
+
+    // Record every signal on the MPRIS object path, in arrival order.
+    let watcher = gio::bus_get_future(gio::BusType::Session).await.expect("bus");
+    let signals: Rc<RefCell<Vec<String>>> = Rc::default();
+    let s = signals.clone();
+    #[allow(deprecated)]
+    let _sub = watcher.signal_subscribe(
+        None,
+        None,
+        None,
+        Some("/org/mpris/MediaPlayer2"),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, member, params| s.borrow_mut().push(format!("{member} {}", params.print(true))),
+    );
+    let seen = |needle: &'static str| {
+        let s = signals.clone();
+        move || s.borrow().iter().any(|x| x.contains(needle))
     };
-    mpris.set_track(&t, Some("current lyric line"));
+
+    let t = track("1440818588", "Test & Song", 200_000);
+    mpris.set_track(&t);
     mpris.set_playing(true);
     mpris.set_position_us(30_000_000);
     mpris.set_volume(0.25);
     mpris.set_can_go_prev(false);
+    settle(300).await;
 
     // Introspection shows the player interface.
     let intro = sh(["gdbus", "introspect", "--session", "--dest", &name, "--object-path", "/org/mpris/MediaPlayer2"]
@@ -105,7 +129,6 @@ async fn run() {
         "'xesam:title': <'Test & Song'>",
         "'xesam:artist': <['Test Artist']>",
         "'xesam:album': <'Test Album'>",
-        "'xesam:asText': <'current lyric line'>",
         "'mpris:trackid': <objectpath '/org/amlite/track/1440818588'>",
         "'mpris:length': <int64 200000000>",
         "'mpris:artUrl': <'https://example.invalid/600x600bb.jpg'>",
@@ -115,31 +138,109 @@ async fn run() {
         "'CanGoPrevious': <false>",
         "'CanGoNext': <true>",
         "'CanSeek': <true>",
+        "'Shuffle': <false>",
+        "'LoopStatus': <'None'>",
     ] {
         assert!(props.contains(needle), "missing {needle} in {props}");
     }
+    // No lyrics yet: the key is absent (not an empty string).
+    assert!(!props.contains("xesam:asText"), "{props}");
 
-    // Lyric line updates go through.
-    mpris.set_lyric_line(Some("next line"));
-    let md = sh(gdbus_call(&name, "org.freedesktop.DBus.Properties.Get", &["org.mpris.MediaPlayer2.Player", "Metadata"])).await;
-    assert!(md.contains("'xesam:asText': <'next line'>"), "{md}");
+    // Full plain lyrics go into xesam:asText.
+    mpris.set_lyrics_text(Some("First line\nSecond line\n\nThird line"));
+    settle(200).await;
+    let md = get(&name, "Metadata").await;
+    assert!(md.contains("'xesam:asText': <'First line\\nSecond line\\n\\nThird line'>"), "{md}");
+    mpris.set_lyrics_text(Some("   "));
+    settle(200).await;
+    assert!(!get(&name, "Metadata").await.contains("xesam:asText"));
+    mpris.set_lyrics_text(Some("First line"));
+
+    // Regular progress is silent; a jump > 2 s emits Seeked with the new position.
+    settle(200).await;
+    signals.borrow_mut().clear();
+    mpris.set_position_us(30_250_000);
+    mpris.set_position_us(31_500_000);
+    settle(300).await;
+    assert!(!signals.borrow().iter().any(|s| s.starts_with("Seeked")), "{:?}", signals.borrow());
+    mpris.set_position_us(95_000_000);
+    wait_until("Seeked(95 s)", 5, seen("Seeked (int64 95000000,)")).await;
+    assert!(get(&name, "Position").await.contains("int64 95000000"));
+
+    // Track change: Metadata (new trackid/title/length, old lyrics dropped) then
+    // Seeked(0), and Position reads 0 immediately.
+    signals.borrow_mut().clear();
+    let t2 = track("999", "Second Song", 123_000);
+    mpris.set_track(&t2);
+    assert!(get(&name, "Position").await.contains("<int64 0>"));
+    wait_until("Seeked(0) after track change", 5, seen("Seeked (int64 0,)")).await;
+    {
+        let sig = signals.borrow();
+        let md_idx = sig
+            .iter()
+            .position(|s| s.starts_with("PropertiesChanged") && s.contains("/org/amlite/track/999"))
+            .unwrap_or_else(|| panic!("no Metadata PropertiesChanged in {sig:?}"));
+        let seek_idx = sig.iter().position(|s| s.starts_with("Seeked")).unwrap();
+        assert!(md_idx < seek_idx, "Metadata must precede Seeked: {sig:?}");
+        let md = &sig[md_idx];
+        assert!(md.contains("'xesam:title': <'Second Song'>"), "{md}");
+        assert!(md.contains("'mpris:length': <int64 123000000>"), "{md}");
+        assert!(!md.contains("xesam:asText"), "stale lyrics leaked into new track: {md}");
+    }
+    eprintln!("track-change signals: {:#?}", signals.borrow());
+    // Re-setting the same track does not reset the position or emit Seeked.
+    mpris.set_position_us(10_000_000);
+    settle(200).await;
+    signals.borrow_mut().clear();
+    mpris.set_track(&t2);
+    settle(300).await;
+    assert!(signals.borrow().is_empty(), "{:?}", signals.borrow());
+    assert!(get(&name, "Position").await.contains("int64 10000000"));
+
+    // Shuffle / LoopStatus: app → MPRIS (PropertiesChanged) ...
+    signals.borrow_mut().clear();
+    mpris.set_shuffle(true);
+    mpris.set_repeat(2);
+    wait_until("Shuffle changed", 5, seen("'Shuffle': <true>")).await;
+    wait_until("LoopStatus changed", 5, seen("'LoopStatus': <'Playlist'>")).await;
+    mpris.set_repeat(1);
+    wait_until("LoopStatus Track", 5, seen("'LoopStatus': <'Track'>")).await;
+    // ... and MPRIS → app.
+    set(&name, "Shuffle", "<false>").await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::SetShuffle(false));
+    set(&name, "LoopStatus", "<'Playlist'>").await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::SetRepeat(2));
+    set(&name, "LoopStatus", "<'None'>").await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::SetRepeat(0));
 
     // Methods are forwarded as MprisCmd.
     sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.PlayPause", &[])).await;
     assert_eq!(expect_cmd(&rx).await, MprisCmd::PlayPause);
     sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.Next", &[])).await;
     assert_eq!(expect_cmd(&rx).await, MprisCmd::Next);
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.Previous", &[])).await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::Previous);
     sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.Seek", &["--", "-5000000"])).await;
     assert_eq!(expect_cmd(&rx).await, MprisCmd::Seek(-5_000_000));
     // SetPosition with a stale track id is ignored; the matching one is forwarded.
-    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.SetPosition", &["/org/amlite/track/999", "1000000"])).await;
-    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.SetPosition", &["/org/amlite/track/1440818588", "42000000"])).await;
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.SetPosition", &["/org/amlite/track/1440818588", "1000000"])).await;
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.SetPosition", &["/org/amlite/track/999", "42000000"])).await;
     assert_eq!(expect_cmd(&rx).await, MprisCmd::SetPosition(42_000_000));
-    sh(gdbus_call(&name, "org.freedesktop.DBus.Properties.Set", &["org.mpris.MediaPlayer2.Player", "Volume", "<0.5>"])).await;
+    set(&name, "Volume", "<0.5>").await;
     assert_eq!(expect_cmd(&rx).await, MprisCmd::Volume(0.5));
     sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Raise", &[])).await;
     assert_eq!(expect_cmd(&rx).await, MprisCmd::Raise);
     assert!(rx.is_empty());
+
+    // Nothing playing: Stopped, empty metadata, position 0.
+    signals.borrow_mut().clear();
+    mpris.clear();
+    wait_until("Stopped", 5, seen("'PlaybackStatus': <'Stopped'>")).await;
+    let md = get(&name, "Metadata").await;
+    assert!(!md.contains("xesam:title") && !md.contains("mpris:trackid"), "{md}");
+    assert!(get(&name, "Position").await.contains("<int64 0>"));
+    let status = get(&name, "PlaybackStatus").await;
+    assert!(status.contains("'Stopped'"), "{status}");
 
     // Release the bus name.
     assert!(name_has_owner(&name).await);

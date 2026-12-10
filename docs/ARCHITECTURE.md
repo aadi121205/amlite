@@ -128,8 +128,13 @@ Engine logs go to stderr only; stdout is protocol only.
   played ≥ min(50 %, 240 s).
 - `discord.rs`: `Discord::new(client_id)`, `set(&TrackInfo, position, playing)`, `clear()`; never panics if Discord isn't running (reconnect lazily).
 - `mpris.rs`: `org.mpris.MediaPlayer2.amlite` via `mpris-server`; runs on glib main loop;
-  exposes metadata incl. `xesam:asText` lyrics line if available; forwards
-  Play/Pause/PlayPause/Next/Previous/Seek/SetPosition/Volume as an `MprisCmd` over async_channel.
+  property changes/signals are applied in order by one task. A track change emits `Metadata`
+  then `Seeked(0)`; position jumps > 2 s emit `Seeked`. `xesam:asText` = the track's full plain
+  lyrics (key omitted when there are none). Forwards Play/Pause/PlayPause/Stop/Next/Previous/
+  Seek/SetPosition/Volume/Shuffle/LoopStatus as an `MprisCmd` over async_channel.
+- `traylyric.rs`: pushes the live synced line (with word timings + `positionMs` ≤ 4 Hz) to
+  `org.gnome.Shell.TrayLyric.UpdateLyric` (GNOME Dynamic Music Pill), sender `"amlite"`;
+  `""` on track change / stop / end of lyrics. Watches the name; silent when absent.
 - `TrackInfo` (in `src/model.rs`): `{id,name,artist,album,artwork_url,duration_ms,isrc,genres,artist_id,album_id}` with `from_item(&serde_json::Value)`.
 
 ## Engine implementation notes (engine/engine.py)

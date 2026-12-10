@@ -19,9 +19,12 @@
 //!
 //! Setters are synchronous; they update local state immediately and emit
 //! `PropertiesChanged` asynchronously (only when a value actually changed).
-//! The current lyric line goes into `xesam:asText` (read by GNOME "Dynamic Music Pill").
+//! The track's full plain lyrics go into `xesam:asText` (GNOME "Dynamic Music Pill" reads it
+//! as the whole lyrics text); the live line is pushed separately, see [`crate::traylyric`].
+//! Every state change is applied in order by one task, and a track change emits
+//! `Metadata` followed by `Seeked(0)`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::glib;
@@ -71,8 +74,8 @@ fn track_id(id: &str) -> TrackId {
     TrackId::try_from(track_object_path(id)).unwrap_or(TrackId::NO_TRACK)
 }
 
-/// Build the MPRIS metadata map for a track (+ optional current lyric line).
-pub fn build_metadata(t: &TrackInfo, lyric_line: Option<&str>) -> Metadata {
+/// Build the MPRIS metadata map for a track (+ optional full plain lyrics for `xesam:asText`).
+pub fn build_metadata(t: &TrackInfo, lyrics: Option<&str>) -> Metadata {
     let mut m = Metadata::new();
     m.set_trackid(Some(track_id(&t.id)));
     if !t.name.is_empty() {
@@ -97,17 +100,37 @@ pub fn build_metadata(t: &TrackInfo, lyric_line: Option<&str>) -> Metadata {
     if !genres.is_empty() {
         m.set_genre(Some(genres));
     }
-    if let Some(l) = lyric_line.map(str::trim).filter(|l| !l.is_empty()) {
+    if let Some(l) = lyrics.map(str::trim).filter(|l| !l.is_empty()) {
         m.set_lyrics(Some(l.to_string()));
     }
     m
 }
 
+/// A state change, applied in order by a single task so clients see e.g.
+/// `Metadata` → `Seeked(0)` → `PlaybackStatus` in the order they were made.
+enum Op {
+    Metadata(Metadata),
+    Status(PlaybackStatus),
+    Seeked(Time),
+    Volume(f64),
+    Shuffle(bool),
+    Loop(LoopStatus),
+    CanNext(bool),
+    CanPrev(bool),
+}
+
+/// Position jumps larger than this (µs) between two updates emit `Seeked`.
+pub const JUMP_US: i64 = 2_000_000;
+
 /// Running MPRIS server. Dropping it (or [`Mpris::shutdown`]) releases the bus name.
 pub struct Mpris {
     player: Rc<Player>,
-    ctx: glib::MainContext,
+    ops: async_channel::Sender<Op>,
     track: Rc<RefCell<Option<TrackInfo>>>,
+    /// Full plain lyrics of the current track (`xesam:asText`).
+    lyrics_text: RefCell<Option<String>>,
+    /// Last position reported via [`Mpris::set_position_us`] (µs).
+    last_pos: Cell<i64>,
 }
 
 impl std::fmt::Debug for Mpris {
@@ -200,91 +223,127 @@ impl Mpris {
         }
 
         ctx.spawn_local(player.run());
-        Ok(Mpris { player, ctx, track })
-    }
 
-    fn spawn<F>(&self, f: impl FnOnce(Rc<Player>) -> F)
-    where
-        F: std::future::Future<Output = mpris_server::zbus::Result<()>> + 'static,
-    {
-        let fut = f(self.player.clone());
-        self.ctx.spawn_local(async move {
-            if let Err(e) = fut.await {
-                eprintln!("amlite: mpris: {e}");
+        // Serialised property updates / signals. Ends (dropping its `Rc<Player>`)
+        // when the `Mpris` — the only sender — is dropped.
+        let (ops, rx) = async_channel::unbounded::<Op>();
+        let p = player.clone();
+        ctx.spawn_local(async move {
+            while let Ok(op) = rx.recv().await {
+                let r = match op {
+                    Op::Metadata(m) => p.set_metadata(m).await,
+                    Op::Status(s) => p.set_playback_status(s).await,
+                    Op::Seeked(t) => p.seeked(t).await,
+                    Op::Volume(v) => p.set_volume(v).await,
+                    Op::Shuffle(b) => p.set_shuffle(b).await,
+                    Op::Loop(l) => p.set_loop_status(l).await,
+                    Op::CanNext(b) => p.set_can_go_next(b).await,
+                    Op::CanPrev(b) => p.set_can_go_previous(b).await,
+                };
+                if let Err(e) = r {
+                    eprintln!("amlite: mpris: {e}");
+                }
             }
         });
+        Ok(Mpris { player, ops, track, lyrics_text: RefCell::new(None), last_pos: Cell::new(0) })
     }
 
-    /// Set the current track and lyric line (`xesam:asText`). Cheap to call on every
-    /// lyric change: nothing is emitted if the metadata is unchanged.
-    pub fn set_track(&self, t: &TrackInfo, lyric_line: Option<&str>) {
-        let md = build_metadata(t, lyric_line);
+    fn op(&self, op: Op) {
+        let _ = self.ops.try_send(op);
+    }
+
+    fn push_metadata(&self) {
+        if let Some(t) = self.track.borrow().as_ref() {
+            self.op(Op::Metadata(build_metadata(t, self.lyrics_text.borrow().as_deref())));
+        }
+    }
+
+    /// Set the current track. On a track change this resets `Position` to 0,
+    /// drops the previous track's lyrics, emits `Metadata` and then `Seeked(0)`, so
+    /// clients stop extrapolating the old position. Re-setting the same track only
+    /// re-emits `Metadata` if something changed.
+    pub fn set_track(&self, t: &TrackInfo) {
         let changed_track = self.track.borrow().as_ref().is_none_or(|old| old.id != t.id);
         *self.track.borrow_mut() = Some(t.clone());
         if changed_track {
+            *self.lyrics_text.borrow_mut() = None;
+        }
+        self.push_metadata();
+        if changed_track {
             self.player.set_position(Time::ZERO);
-        }
-        self.spawn(move |p| async move { p.set_metadata(md).await });
-    }
-
-    /// Update only the lyric line for the current track.
-    pub fn set_lyric_line(&self, lyric_line: Option<&str>) {
-        let t = self.track.borrow().clone();
-        if let Some(t) = t {
-            self.set_track(&t, lyric_line);
+            self.last_pos.set(0);
+            self.op(Op::Seeked(Time::ZERO));
         }
     }
 
-    /// Clear metadata (nothing playing) and set status to Stopped.
+    /// Full plain lyrics of the current track for `xesam:asText` (`None`/blank omits the key).
+    pub fn set_lyrics_text(&self, text: Option<&str>) {
+        let text = text.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        if *self.lyrics_text.borrow() == text {
+            return;
+        }
+        *self.lyrics_text.borrow_mut() = text;
+        self.push_metadata();
+    }
+
+    /// Clear metadata (nothing playing) and set status to Stopped, position 0.
     pub fn clear(&self) {
         *self.track.borrow_mut() = None;
+        *self.lyrics_text.borrow_mut() = None;
         self.player.set_position(Time::ZERO);
-        self.spawn(|p| async move {
-            p.set_metadata(Metadata::new()).await?;
-            p.set_playback_status(PlaybackStatus::Stopped).await
-        });
+        self.last_pos.set(0);
+        self.op(Op::Metadata(Metadata::new()));
+        self.op(Op::Status(PlaybackStatus::Stopped));
     }
 
     /// Playing / Paused.
     pub fn set_playing(&self, playing: bool) {
-        let s = if playing { PlaybackStatus::Playing } else { PlaybackStatus::Paused };
-        self.spawn(move |p| async move { p.set_playback_status(s).await });
+        self.op(Op::Status(if playing { PlaybackStatus::Playing } else { PlaybackStatus::Paused }));
     }
 
-    /// Stopped.
+    /// Stopped (position 0; metadata kept, see [`Mpris::clear`]).
     pub fn set_stopped(&self) {
-        self.spawn(|p| async move { p.set_playback_status(PlaybackStatus::Stopped).await });
+        self.player.set_position(Time::ZERO);
+        self.last_pos.set(0);
+        self.op(Op::Status(PlaybackStatus::Stopped));
     }
 
-    /// Update the position (µs) silently — clients poll `Position` and extrapolate.
-    /// Call [`Mpris::seeked`] instead after a real seek.
+    /// Update the position (µs). Regular progress is silent (clients poll `Position`
+    /// and extrapolate); a jump of more than [`JUMP_US`] (seek, repeat, engine
+    /// resync) also emits `Seeked`.
     pub fn set_position_us(&self, us: i64) {
-        self.player.set_position(Time::from_micros(us.max(0)));
+        let us = us.max(0);
+        let jumped = (us - self.last_pos.get()).abs() > JUMP_US;
+        self.last_pos.set(us);
+        self.player.set_position(Time::from_micros(us));
+        if jumped {
+            self.op(Op::Seeked(Time::from_micros(us)));
+        }
     }
 
-    /// Update the position and emit `Seeked` (call only on actual seeks / jumps).
+    /// Update the position and always emit `Seeked`.
     pub fn seeked(&self, us: i64) {
         let t = Time::from_micros(us.max(0));
+        self.last_pos.set(us.max(0));
         self.player.set_position(t);
-        self.spawn(move |p| async move { p.seeked(t).await });
+        self.op(Op::Seeked(t));
     }
 
     /// Volume 0.0..=1.0.
     pub fn set_volume(&self, v: f64) {
-        let v = v.clamp(0.0, 1.0);
-        self.spawn(move |p| async move { p.set_volume(v).await });
+        self.op(Op::Volume(v.clamp(0.0, 1.0)));
     }
 
     pub fn set_can_go_next(&self, b: bool) {
-        self.spawn(move |p| async move { p.set_can_go_next(b).await });
+        self.op(Op::CanNext(b));
     }
 
     pub fn set_can_go_prev(&self, b: bool) {
-        self.spawn(move |p| async move { p.set_can_go_previous(b).await });
+        self.op(Op::CanPrev(b));
     }
 
     pub fn set_shuffle(&self, on: bool) {
-        self.spawn(move |p| async move { p.set_shuffle(on).await });
+        self.op(Op::Shuffle(on));
     }
 
     /// Engine repeat mode: 0 none, 1 one, 2 all.
@@ -294,7 +353,7 @@ impl Mpris {
             2 => LoopStatus::Playlist,
             _ => LoopStatus::None,
         };
-        self.spawn(move |p| async move { p.set_loop_status(l).await });
+        self.op(Op::Loop(l));
     }
 
     /// The well-known bus name we own.
