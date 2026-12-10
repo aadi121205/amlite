@@ -321,8 +321,10 @@ async fn until(ms: u64, cond: impl Fn() -> bool) -> bool {
     true
 }
 
+/// The last command the UI sent, ignoring the Mix autoplay's `playLater` top-ups (a short
+/// queue, e.g. a single, gets them right after it starts).
 fn last_sent(app: &App) -> Option<serde_json::Value> {
-    app.engine.sent.borrow().last().cloned()
+    app.engine.sent.borrow().iter().rev().find(|v| v["cmd"] != "playLater").cloned()
 }
 
 fn cards(flow: &gtk::Widget) -> Vec<gtk::Widget> {
@@ -370,7 +372,8 @@ pub fn run_clicks(app: Rc<App>, dir: PathBuf) {
 
         // ── every sidebar row ──
         for (name, page, title) in [
-            ("foryou", "grid", "For You"),
+            ("foryou", "browse", "For You"),
+            ("radio", "browse", "Radio"),
             ("recent", "list", "Recently Played"),
             ("recently-added", "grid", "Recently Added"),
             ("songs", "list", "Songs"),
@@ -509,7 +512,7 @@ pub fn run_clicks(app: Rc<App>, dir: PathBuf) {
             shot(&app, &dir, "c06-row-menu");
             let pop = all(&mb).into_iter().find(|w| w.is::<gtk::Popover>());
             let pn = pop.as_ref().and_then(|po| {
-                all(po).into_iter().find(|w| w.downcast_ref::<gtk::Button>().is_some_and(|b| b.label().as_deref() == Some("Play next")))
+                all(po).into_iter().find(|w| w.downcast_ref::<gtk::Button>().is_some_and(|b| b.label().as_deref() == Some("Play Next")))
             });
             c.check(pop.as_ref().is_some_and(|w| w.is_visible()), "songs: row menu opens");
             let popover = pop.clone().and_then(|w| w.downcast::<gtk::Popover>().ok());
@@ -538,29 +541,30 @@ pub fn run_clicks(app: Rc<App>, dir: PathBuf) {
         }
 
         // ── For You ──
+        let browse = by_id(&app, "browse_box");
         p.click(&side_row("foryou")).await;
-        let loaded = until(20_000, || !cards(&grid).is_empty()).await;
-        let cs = cards(&grid);
+        let loaded = until(20_000, || !cards(&browse).is_empty()).await;
+        let cs = cards(&browse);
         let types: std::collections::BTreeSet<String> = cs.iter().map(|w| w.widget_name().to_string()).collect();
         c.check(loaded, format!("for you: {} cards, types {types:?}", cs.len()));
         wait(1500).await;
         shot(&app, &dir, "c07-foryou");
-        for ty in types.iter().filter(|t| t.as_str() != "stations") {
-            if app.ui_page().as_deref() != Some("grid") {
+        for ty in types.iter().filter(|t| !matches!(t.as_str(), "stations" | "artists")) {
+            if app.ui_page().as_deref() != Some("browse") {
                 p.click(&side_row("foryou")).await;
-                until(20_000, || !cards(&grid).is_empty()).await;
+                until(20_000, || !cards(&browse).is_empty()).await;
                 wait(300).await;
             }
-            let Some(card) = cards(&grid).into_iter().find(|w| w.widget_name() == ty.as_str()) else { continue };
+            let Some(card) = cards(&browse).into_iter().find(|w| w.widget_name() == ty.as_str()) else { continue };
             p.click(&sub(&card, "card-title").unwrap()).await;
             let opened = until(15_000, || app.ui_page().as_deref() == Some("list") && !rows(&list).is_empty()).await;
             let opened = opened && header_title(&app) != "For You";
             c.check(opened, format!("for you/{ty}: card click → {:?} {:?}, {} tracks",
                 app.ui_page(), label_text(&app, "list_title"), rows(&list).len()));
             p.click(&back).await;
-            until(2000, || app.ui_page().as_deref() == Some("grid")).await;
+            until(2000, || app.ui_page().as_deref() == Some("browse")).await;
         }
-        if let Some(card) = cards(&grid).into_iter().find(|w| w.widget_name() == "stations") {
+        if let Some(card) = cards(&browse).into_iter().find(|w| w.widget_name() == "stations") {
             let n_sent = app.engine.sent.borrow().len();
             p.click(&sub(&card, "card-title").unwrap()).await;
             until(2000, || app.engine.sent.borrow().len() > n_sent).await;
@@ -592,7 +596,17 @@ pub fn run_clicks(app: Rc<App>, dir: PathBuf) {
             }
             let Some(card) = all(&results).into_iter().find(|w| w.has_css_class("album-card") && w.widget_name() == ty) else { continue };
             p.click(&sub(&card, "card-title").unwrap()).await;
-            let opened = until(15_000, || app.ui_page().as_deref() == Some("list") && !rows(&list).is_empty()).await;
+            let opened = if ty == "artists" {
+                // artist page: header with the artist, top songs, albums…
+                let browse = by_id(&app, "browse_box");
+                until(15_000, || app.ui_page().as_deref() == Some("browse") && !cards(&browse).is_empty()).await
+            } else {
+                until(15_000, || app.ui_page().as_deref() == Some("list") && !rows(&list).is_empty()).await
+            };
+            if ty == "artists" {
+                wait(1200).await;
+                shot(&app, &dir, "c09b-artist");
+            }
             c.check(opened, format!("search/{ty}: card click → {:?} {:?}, {} tracks",
                 app.ui_page(), label_text(&app, "list_title"), rows(&list).len()));
             wait(800).await;

@@ -38,7 +38,12 @@ pub struct Engine {
 
 /// Commands that never change playback or account state.
 fn read_only(cmd: &Value) -> bool {
-    matches!(cmd["cmd"].as_str(), Some("api" | "getQueue" | "quit"))
+    match cmd["cmd"].as_str() {
+        // Library / playlist / rating writes change the account.
+        Some("api") => cmd["method"].as_str().is_none_or(|m| m.eq_ignore_ascii_case("GET")),
+        Some("getQueue" | "quit") => true,
+        _ => false,
+    }
 }
 
 /// How long the engine gets to quit cleanly (it flushes localStorage/cookies) before it is killed.
@@ -256,6 +261,15 @@ impl Engine {
 
     pub async fn api(&self, path: &str, params: Value) -> Result<Value, String> {
         self.request(json!({"cmd": "api", "path": path, "params": params})).await
+    }
+
+    /// An API call with another method (POST / PUT / DELETE) and an optional JSON body.
+    pub async fn api_with(&self, method: &str, path: &str, params: Value, body: Value) -> Result<Value, String> {
+        let mut cmd = json!({"cmd": "api", "method": method, "path": path, "params": params});
+        if !body.is_null() {
+            cmd["body"] = body;
+        }
+        self.request(cmd).await
     }
 }
 

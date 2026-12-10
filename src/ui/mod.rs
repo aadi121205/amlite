@@ -16,7 +16,16 @@ use crate::art;
 use crate::engine::Engine;
 use crate::integrations::{Integrations, IntegMsg};
 
+mod artist;
+mod controls;
+mod library;
 mod nowplaying;
+mod pages;
+mod search;
+
+/// Re-renders a page (the back button's history): pages are refilled in place, so going
+/// back re-opens the page rather than just re-showing its widget.
+type Route = Rc<dyn Fn(&Rc<App>)>;
 
 /// What the big button on the status page does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +79,8 @@ pub struct Ui {
     list_subtitle: gtk::Label,
     list_play: gtk::Button,
     list_shuffle: gtk::Button,
+    list_add: gtk::Button,
+    list_love: gtk::ToggleButton,
     list_tracks: gtk::ListBox,
     list_more: gtk::Button,
     grid_title: gtk::Label,
@@ -77,6 +88,7 @@ pub struct Ui {
     grid_more: gtk::Button,
     queue_mode_label: gtk::Label,
     queue_list: gtk::ListBox,
+    queue_clear: gtk::Button,
     lyrics_scroll: gtk::ScrolledWindow,
     lyrics_box: gtk::Box,
     now_art: gtk::Image,
@@ -104,6 +116,7 @@ pub struct Ui {
     set_quality: adw::ComboRow,
     set_crossfade: adw::SpinRow,
     set_low_memory: adw::SwitchRow,
+    set_artwork_accent: adw::SwitchRow,
     set_discord: adw::SwitchRow,
     set_discord_id: adw::EntryRow,
     set_lastfm: adw::SwitchRow,
@@ -146,8 +159,28 @@ pub struct App {
     list_ctx: RefCell<ListCtx>,
     grid_next: RefCell<Option<(String, u32)>>, // (next path, page size)
     /// Pages to return to with the back button: (stack page, header title).
-    nav_back: RefCell<Vec<(String, String)>>,
-    search_gen: Cell<u64>,
+    nav_back: RefCell<Vec<Route>>,
+    /// Re-opens the page that is showing now (pushed on `nav_back` when leaving it).
+    route: RefCell<Option<Route>>,
+    /// The user's library playlists (id, name), for "Add to Playlist".
+    library_playlists: RefCell<Vec<(String, String)>>,
+    /// Album / playlist shown on the list page: (resource type, id, name).
+    list_resource: RefCell<Option<(String, String, String)>>,
+    /// Set while the love button is updated from the API (not a user click).
+    list_love_syncing: Cell<bool>,
+    search_history: RefCell<amlite::search_history::SearchHistory>,
+    // sleep timer
+    sleep_source: RefCell<Option<glib::SourceId>>,
+    sleep_end_of_song: Cell<bool>,
+    // resume: the queue's ids (cached from the engine), when the session was last saved
+    session_ids: RefCell<Vec<String>>,
+    session_saved_at: Cell<u64>,
+    session_restored: Cell<bool>,
+    /// Accent colour from the playing song's artwork.
+    accent_css: gtk::CssProvider,
+    /// Full-screen Now Playing view and mini player.
+    nowplaying: RefCell<Option<Rc<nowplaying::NowPlaying>>>,
+    pub(super) search_gen: Cell<u64>,
     /// Bumped whenever the list/grid page is reset, so late API answers for a page the user
     /// already left are dropped instead of being appended to the new one.
     page_gen: Cell<u64>,
@@ -192,7 +225,7 @@ fn with_limit((path, mut params): (String, Value), limit: u32) -> (String, Value
     (path, params)
 }
 
-fn clear_box(b: &gtk::Box) {
+pub(super) fn clear_box(b: &gtk::Box) {
     while let Some(c) = b.first_child() {
         b.remove(&c);
     }
@@ -204,6 +237,7 @@ fn play_kind(resource_type: &str) -> Option<&'static str> {
         "albums" | "library-albums" => Some("album"),
         "playlists" | "library-playlists" => Some("playlist"),
         "stations" => Some("station"),
+        "songs" | "library-songs" => Some("song"),
         _ => None,
     }
 }
@@ -270,6 +304,8 @@ impl App {
             list_subtitle: o!("list_subtitle"),
             list_play: o!("list_play"),
             list_shuffle: o!("list_shuffle"),
+            list_add: o!("list_add"),
+            list_love: o!("list_love"),
             list_tracks: o!("list_tracks"),
             list_more: o!("list_more"),
             grid_title: o!("grid_title"),
@@ -277,6 +313,7 @@ impl App {
             grid_more: o!("grid_more"),
             queue_mode_label: o!("queue_mode_label"),
             queue_list: o!("queue_list"),
+            queue_clear: o!("queue_clear"),
             lyrics_scroll: o!("lyrics_scroll"),
             lyrics_box: o!("lyrics_box"),
             now_art: o!("now_art"),
@@ -303,6 +340,7 @@ impl App {
             set_quality: o!("set_quality"),
             set_crossfade: o!("set_crossfade"),
             set_low_memory: o!("set_low_memory"),
+            set_artwork_accent: o!("set_artwork_accent"),
             set_discord: o!("set_discord"),
             set_discord_id: o!("set_discord_id"),
             set_lastfm: o!("set_lastfm"),
@@ -345,6 +383,22 @@ impl App {
             list_ctx: RefCell::new(ListCtx::default()),
             grid_next: RefCell::new(None),
             nav_back: RefCell::new(Vec::new()),
+            route: RefCell::new(None),
+            library_playlists: RefCell::new(Vec::new()),
+            list_resource: RefCell::new(None),
+            list_love_syncing: Cell::new(false),
+            sleep_source: RefCell::new(None),
+            sleep_end_of_song: Cell::new(false),
+            session_ids: RefCell::new(Vec::new()),
+            session_saved_at: Cell::new(0),
+            session_restored: Cell::new(false),
+            accent_css: gtk::CssProvider::new(),
+            nowplaying: RefCell::new(None),
+            search_history: RefCell::new(if mock {
+                amlite::search_history::SearchHistory::default()
+            } else {
+                amlite::search_history::SearchHistory::load()
+            }),
             search_gen: Cell::new(0),
             page_gen: Cell::new(0),
             engine_ready: Cell::new(false),
@@ -355,6 +409,7 @@ impl App {
         });
 
         this.connect_signals(app);
+        *this.nowplaying.borrow_mut() = Some(nowplaying::NowPlaying::new(&this));
         this.load_settings_into_form();
 
         // Event pump from engine.
@@ -388,6 +443,10 @@ impl App {
             }
         }
         this
+    }
+
+    fn np(&self) -> Option<Rc<nowplaying::NowPlaying>> {
+        self.nowplaying.borrow().clone()
     }
 
     pub fn ui_page(&self) -> Option<String> {
@@ -495,6 +554,12 @@ impl App {
         }));
         let t = self.clone();
         add_action("settings", Box::new(move || t.navigate("settings")));
+        let t = self.clone();
+        add_action("shortcuts", Box::new(move || t.show_shortcuts()));
+        app.set_accels_for_action("app.shortcuts", &["<Control>question"]);
+        self.add_sleep_action(app);
+        self.connect_shortcuts();
+        self.install_accent_provider();
         app.set_accels_for_action("app.settings", &["<Control>comma"]);
         let a = app.clone();
         add_action("quit", Box::new(move || a.quit()));
@@ -570,6 +635,16 @@ impl App {
             let q = e.text().to_string();
             if q.trim().chars().count() >= 2 {
                 t.search(q);
+            } else if q.trim().is_empty() {
+                t.show_search_history();
+            }
+        });
+        let t = self.clone();
+        ui.search_entry.connect_activate(move |e| {
+            let q = e.text().to_string();
+            t.remember_search(&q);
+            if q.trim().chars().count() >= 2 {
+                t.search(q);
             }
         });
 
@@ -578,6 +653,9 @@ impl App {
         ui.list_play.connect_clicked(move |_| t.play_list_ctx(0, false));
         let t = self.clone();
         ui.list_shuffle.connect_clicked(move |_| t.play_list_ctx(0, true));
+        self.connect_list_actions();
+        let t = self.clone();
+        ui.queue_clear.connect_clicked(move |_| t.queue_edit(json!({"cmd": "clearQueue"})));
         let t = self.clone();
         ui.list_more.connect_clicked(move |_| t.list_load_more());
         let t = self.clone();
@@ -816,6 +894,9 @@ impl App {
                     self.signin_pending.set(false);
                 }
                 self.set_authorized(authorized);
+                if authorized {
+                    self.maybe_restore_session();
+                }
                 if self.signin_pending.get() {
                     self.continue_signin();
                 }
@@ -825,6 +906,9 @@ impl App {
                 let st = ev["state"].as_str().unwrap_or("");
                 let playing = st == "playing";
                 self.playing.set(playing);
+                if let Some(np) = self.np() {
+                    np.set_playing(playing);
+                }
                 self.ui.play_button.set_icon_name(if playing {
                     "media-playback-pause-symbolic"
                 } else {
@@ -915,6 +999,13 @@ impl App {
             m.set_position_us((pos * 1e6) as i64);
         }
         self.update_lyric_line(pos);
+        if let Some(np) = self.np() {
+            np.set_time(pos, self.duration.get());
+            np.set_lyric_pos((pos.max(0.0) * 1000.0) as u64);
+        }
+        if self.playing.get() && unix_now().saturating_sub(self.session_saved_at.get()) >= 15 {
+            self.save_session();
+        }
         self.tray.update(self.lyrics.borrow().as_ref(), (pos.max(0.0) * 1000.0) as u64, self.playing.get());
 
         // Last.fm scrobble once the rule is met.
@@ -957,6 +1048,7 @@ impl App {
             }
             return;
         }
+        let had_track = self.current.borrow().is_some();
         self.finish_track_accounting();
         self.played_secs.set(0.0);
         self.scrobbled.set(false);
@@ -965,6 +1057,9 @@ impl App {
         *self.current.borrow_mut() = item.clone();
         // The old track's line must not linger on the panel.
         self.tray.clear();
+        if let Some(np) = self.np() {
+            np.set_track(item.as_ref());
+        }
 
         match &item {
             Some(t) => {
@@ -983,6 +1078,11 @@ impl App {
                 }
                 self.integ.send(IntegMsg::Track(t.clone()));
                 self.load_lyrics(t.clone());
+                self.update_accent(Some(t));
+                self.cache_session_queue();
+                if had_track && self.sleep_end_of_song.get() {
+                    self.sleep_fired();
+                }
             }
             None => {
                 self.ui.now_title.set_label("Not playing");
@@ -995,6 +1095,7 @@ impl App {
                 }
                 *self.lyrics.borrow_mut() = None;
                 self.render_lyrics();
+                self.update_accent(None);
             }
         }
         if self.ui.queue_split.shows_sidebar() {
@@ -1038,6 +1139,9 @@ impl App {
     }
 
     fn render_lyrics(self: &Rc<Self>) {
+        if let Some(np) = self.np() {
+            np.set_lyrics(self.lyrics.borrow().as_ref());
+        }
         clear_box(&self.ui.lyrics_box);
         self.lyric_labels.borrow_mut().clear();
         self.cur_line.set(None);
@@ -1122,10 +1226,18 @@ impl App {
         }
         // Collapsed (narrow) layout: show the page, not the sidebar.
         self.ui.split.set_show_content(true);
+        self.show_page(page);
+    }
+
+    /// Show a top-level (sidebar) page without touching the back history.
+    fn show_page(self: &Rc<Self>, page: &str) {
+        let p = page.to_string();
+        self.set_route(move |a| a.show_page(&p));
         let title = match page {
             "search" => "Search",
             "explore" => "Explore",
             "curated" => "Apple Music Playlists",
+            "radio" => "Radio",
             "foryou" => "For You",
             "recent" => "Recently Played",
             "recently-added" => "Recently Added",
@@ -1145,10 +1257,14 @@ impl App {
             "search" => {
                 self.ui.stack.set_visible_child_name("search");
                 self.ui.search_entry.grab_focus();
+                if self.ui.search_entry.text().trim().is_empty() {
+                    self.show_search_history();
+                }
             }
             "foryou" => self.open_for_you(),
             "explore" => self.open_explore(None),
             "curated" => self.open_curated(),
+            "radio" => self.open_radio(),
             "recent" => self.open_songs_list(
                 "Recently Played",
                 "/v1/me/recent/played/tracks",
@@ -1172,20 +1288,26 @@ impl App {
         }
     }
 
+    /// The page being shown is re-opened by `f` (when the user comes back to it).
+    fn set_route(&self, f: impl Fn(&Rc<App>) + 'static) {
+        *self.route.borrow_mut() = Some(Rc::new(f));
+    }
+
     /// Remember the current page so the back button can return to it.
     fn push_nav(&self) {
-        if let Some(cur) = self.ui.stack.visible_child_name() {
-            let title = self.ui.content_page.title().to_string();
-            self.nav_back.borrow_mut().push((cur.to_string(), title));
+        if self.ui.stack.visible_child_name().as_deref() == Some("search") {
+            self.remember_search(&self.ui.search_entry.text());
+        }
+        if let Some(r) = self.route.borrow().clone() {
+            self.nav_back.borrow_mut().push(r);
             self.ui.back_button.set_visible(true);
         }
     }
 
-    pub fn go_back(&self) {
+    pub fn go_back(self: &Rc<Self>) {
         let prev = self.nav_back.borrow_mut().pop();
-        if let Some((page, title)) = prev {
-            self.ui.stack.set_visible_child_name(&page);
-            self.ui.content_page.set_title(&title);
+        if let Some(r) = prev {
+            r(self);
         }
         self.ui.back_button.set_visible(!self.nav_back.borrow().is_empty());
     }
@@ -1217,25 +1339,7 @@ impl App {
             d.add_css_class("time-label");
             row.add_suffix(&d);
         }
-        // Play next / later menu
-        let pop_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let popover = gtk::Popover::builder().child(&pop_box).build();
-        for (label, cmd) in [("Play next", "playNext"), ("Play later", "playLater")] {
-            let b = gtk::Button::with_label(label);
-            b.add_css_class("flat");
-            let (e, id, p) = (self.engine.clone(), t.id.clone(), popover.clone());
-            b.connect_clicked(move |_| {
-                e.send(json!({"cmd": cmd, "ids": [id.clone()]}));
-                p.popdown();
-            });
-            pop_box.append(&b);
-        }
-        let mb = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .popover(&popover)
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .build();
+        let mb = self.song_menu_button(t);
         row.add_suffix(&mb);
         row.connect_activated(move |_| on_activate());
         row
@@ -1363,15 +1467,8 @@ impl App {
             "playlists" => self.open_container("playlist", &id, false),
             "library-playlists" => self.open_container("playlist", &id, true),
             // A station has no track list to show: opening it plays it.
-            "stations" => self.play_resource(r),
-            "artists" => {
-                self.push_nav();
-                self.open_songs_list(
-                    &name,
-                    &format!("/v1/catalog/{{{{storefrontId}}}}/artists/{id}/view/top-songs"),
-                    json!({"limit": 20}),
-                );
-            }
+            "stations" | "songs" | "library-songs" => self.play_resource(r),
+            "artists" => self.open_artist(&id, &name),
             other => self.toast(&format!("Can't open “{name}” ({other})")),
         }
     }
@@ -1392,6 +1489,9 @@ impl App {
         art::load(&self.ui.list_art, &art::sized(art_url, 320));
         self.ui.list_tracks.remove_all();
         self.ui.list_more.set_visible(false);
+        self.ui.list_add.set_visible(false);
+        self.ui.list_love.set_visible(false);
+        *self.list_resource.borrow_mut() = None;
         self.ui.list_scroll.vadjustment().set_value(0.0);
         self.ui.stack.set_visible_child_name("list");
     }
@@ -1483,6 +1583,12 @@ impl App {
 
     fn open_container(self: &Rc<Self>, kind: &str, id: &str, library: bool) {
         self.push_nav();
+        self.show_container(kind, id, library);
+    }
+
+    fn show_container(self: &Rc<Self>, kind: &str, id: &str, library: bool) {
+        let (k, i) = (kind.to_string(), id.to_string());
+        self.set_route(move |a| a.show_container(&k, &i, library));
         self.reset_list("Loading…", "", "");
         *self.list_ctx.borrow_mut() = ListCtx { kind: kind.into(), id: id.into(), limit: 100, ..Default::default() };
         let plural = if kind == "album" { "albums" } else { "playlists" };
@@ -1507,6 +1613,7 @@ impl App {
                 }
             };
             let r = &v["data"][0];
+            this.update_list_actions(r);
             let a = &r["attributes"];
             let sub = [a["artistName"].as_str(), a["curatorName"].as_str(), a.pointer("/description/short").and_then(Value::as_str)]
                 .into_iter()
@@ -1560,6 +1667,7 @@ impl App {
 
     fn reset_grid(&self, title: &str) -> u64 {
         self.ui.grid_title.set_label(title);
+        self.ui.content_page.set_title(title);
         self.ui.grid_flow.remove_all();
         self.ui.grid_more.set_visible(false);
         self.ui.stack.set_visible_child_name("grid");
@@ -1626,53 +1734,6 @@ impl App {
         });
     }
 
-    fn open_for_you(self: &Rc<Self>) {
-        let page = self.reset_grid("For You");
-        let this = self.clone();
-        glib::spawn_future_local(async move {
-            let mut seen = std::collections::HashSet::new();
-            let res = this.engine.api("/v1/me/history/heavy-rotation", json!({"limit": 10})).await;
-            if this.page_gen.get() != page {
-                return;
-            }
-            match res {
-                Ok(v) => {
-                    for r in v["data"].as_array().into_iter().flatten() {
-                        if seen.insert(r["id"].as_str().unwrap_or("").to_string()) {
-                            this.ui.grid_flow.append(&this.card(r, Some("On repeat")));
-                        }
-                    }
-                }
-                Err(e) => this.toast(&format!("Couldn't load heavy rotation: {e}")),
-            }
-            let res = this.engine.api("/v1/me/recommendations", json!({"limit": 10})).await;
-            if this.page_gen.get() != page {
-                return;
-            }
-            match res {
-                Ok(v) => {
-                    for rec in v["data"].as_array().into_iter().flatten() {
-                        let section = rec
-                            .pointer("/attributes/title/stringForDisplay")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        for r in rec.pointer("/relationships/contents/data").and_then(Value::as_array).into_iter().flatten() {
-                            if seen.insert(r["id"].as_str().unwrap_or("").to_string()) {
-                                this.ui.grid_flow.append(&this.card(r, Some(&section)));
-                            }
-                        }
-                    }
-                }
-                Err(e) => this.toast(&format!("Couldn't load recommendations: {e}")),
-            }
-            if this.ui.grid_flow.first_child().is_none() {
-                this.grid_message("No recommendations yet");
-            }
-        });
-    }
-
-
     // ───────────────────────────── sidebar playlists ─────────────────────────────
 
     /// List the user's library playlists under "Your Playlists" in the sidebar.
@@ -1700,6 +1761,7 @@ impl App {
             if !this.authorized.get() {
                 return;
             }
+            *this.library_playlists.borrow_mut() = rows.clone();
             let list = &this.ui.sidebar_playlists;
             list.remove_all();
             for (id, name) in &rows {
@@ -1723,10 +1785,10 @@ impl App {
         }
         self.ui.sidebar_list.unselect_all();
         self.ui.split.set_show_content(true);
-        self.open_container("playlist", id, true);
         // Opened from the sidebar: a top-level page, nothing to go back to.
         self.nav_back.borrow_mut().clear();
         self.ui.back_button.set_visible(false);
+        self.show_container("playlist", id, true);
     }
 
     // ───────────────────────────── now playing → album ─────────────────────────────
@@ -1765,6 +1827,7 @@ impl App {
 
     /// Clear the browse page and show it; returns the page generation for late answers.
     fn reset_browse(&self, title: &str) -> u64 {
+        self.ui.content_page.set_title(title);
         clear_box(&self.ui.browse_box);
         let l = gtk::Label::builder().label(title).xalign(0.0).css_classes(["title-1"]).build();
         self.ui.browse_box.append(&l);
@@ -1858,19 +1921,10 @@ impl App {
             Some((_, name)) => format!("Explore · {name}"),
             None => "Explore".to_string(),
         };
-        let page = self.reset_browse(&title);
-        self.ui.content_page.set_title(&title);
-        if genre.is_some() {
-            // The browse page is refilled in place, so "back" here means: all of Explore.
-            let b = gtk::Button::builder()
-                .label("All genres")
-                .halign(gtk::Align::Start)
-                .css_classes(["pill", "genre-chip"])
-                .build();
-            let t = self.clone();
-            b.connect_clicked(move |_| t.open_explore(None));
-            self.ui.browse_box.append(&b);
+        if let Some(g) = genre.clone() {
+            self.set_route(move |a| a.open_explore(Some(g.clone())));
         }
+        let page = self.reset_browse(&title);
         let this = self.clone();
         glib::spawn_future_local(async move {
             let mut params = json!({"types": "songs,albums,playlists", "limit": 20});
@@ -1915,7 +1969,10 @@ impl App {
                 for g in genres {
                     let b = gtk::Button::builder().label(&g.1).css_classes(["pill", "genre-chip"]).build();
                     let t = this.clone();
-                    b.connect_clicked(move |_| t.open_explore(Some(g.clone())));
+                    b.connect_clicked(move |_| {
+                        t.push_nav();
+                        t.open_explore(Some(g.clone()));
+                    });
                     flow.append(&gtk::FlowBoxChild::builder().child(&b).focusable(false).css_classes(["card-child"]).build());
                 }
                 this.ui.browse_box.append(&flow);
@@ -1964,73 +2021,6 @@ impl App {
 
     // ───────────────────────────── search ─────────────────────────────
 
-    pub fn search(self: &Rc<Self>, q: String) {
-        let generation = self.search_gen.get() + 1;
-        self.search_gen.set(generation);
-        let this = self.clone();
-        glib::spawn_future_local(async move {
-            let res = this
-                .engine
-                .api(
-                    "/v1/catalog/{{storefrontId}}/search",
-                    json!({"term": q, "types": "songs,albums,artists,playlists", "limit": 12}),
-                )
-                .await;
-            if this.search_gen.get() != generation {
-                return; // a newer search superseded this one
-            }
-            let v = match res {
-                Ok(v) => v,
-                Err(e) => return this.toast(&format!("Search failed: {e}")),
-            };
-            let out = &this.ui.search_results;
-            clear_box(out);
-            let section = |title: &str| {
-                let l = gtk::Label::builder().label(title).xalign(0.0).css_classes(["title-3"]).build();
-                out.append(&l);
-            };
-            // Songs
-            let songs: Vec<TrackInfo> = v
-                .pointer("/results/songs/data")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().map(TrackInfo::from_resource).collect())
-                .unwrap_or_default();
-            if !songs.is_empty() {
-                section("Songs");
-                let lb = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
-                let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
-                for (i, s) in songs.iter().enumerate() {
-                    let (e, ids) = (this.engine.clone(), ids.clone());
-                    lb.append(&this.track_row(s, move || {
-                        e.send(json!({"cmd": "setQueue", "kind": "songs", "ids": ids, "startIndex": i}))
-                    }));
-                }
-                out.append(&lb);
-            }
-            for (key, title) in [("artists", "Artists"), ("albums", "Albums"), ("playlists", "Playlists")] {
-                let items = v.pointer(&format!("/results/{key}/data")).and_then(Value::as_array);
-                let Some(items) = items.filter(|a| !a.is_empty()) else { continue };
-                section(title);
-                let flow = gtk::FlowBox::builder()
-                    .selection_mode(gtk::SelectionMode::None)
-                    .homogeneous(true)
-                    .min_children_per_line(2)
-                    .max_children_per_line(8)
-                    .column_spacing(12)
-                    .row_spacing(12)
-                    .build();
-                for r in items {
-                    flow.append(&this.card(r, if key == "artists" { Some("Artist") } else { None }));
-                }
-                out.append(&flow);
-            }
-            if out.first_child().is_none() {
-                let l = gtk::Label::builder().label("No results").css_classes(["dim-label"]).build();
-                out.append(&l);
-            }
-        });
-    }
-
     // ───────────────────────────── queue ─────────────────────────────
 
     pub fn refresh_queue(self: &Rc<Self>) {
@@ -2042,18 +2032,86 @@ impl App {
             };
             this.ui.queue_list.remove_all();
             let pos = v["position"].as_i64().unwrap_or(-1);
-            for (i, it) in v["items"].as_array().into_iter().flatten().enumerate() {
+            let items = v["items"].as_array().cloned().unwrap_or_default();
+            this.ui.queue_clear.set_sensitive((items.len() as i64) > pos + 1);
+            for (i, it) in items.iter().enumerate() {
                 let t = TrackInfo::from_item(it);
                 let e = this.engine.clone();
                 let row = this.track_row(&t, move || e.send(json!({"cmd": "changeToIndex", "index": i})));
-                if i as i64 == pos {
+                let i = i as i64;
+                if i == pos {
                     row.add_css_class("accent");
                     row.set_subtitle(&format!("▶ Now playing · {}", glib::markup_escape_text(&t.artist)));
-                } else if (i as i64) < pos {
+                } else if i < pos {
                     row.set_opacity(0.5);
+                } else {
+                    this.make_queue_row_editable(&row, i);
                 }
                 this.ui.queue_list.append(&row);
             }
+        });
+    }
+
+    /// Upcoming queue rows: a remove button, and a drag handle to reorder (drop onto another
+    /// upcoming row to move there).
+    fn make_queue_row_editable(self: &Rc<Self>, row: &adw::ActionRow, index: i64) {
+        let rm = gtk::Button::builder()
+            .icon_name("list-remove-symbolic")
+            .tooltip_text("Remove from queue")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat", "circular"])
+            .build();
+        let t = self.clone();
+        rm.connect_clicked(move |_| t.queue_edit(json!({"cmd": "removeFromQueue", "index": index})));
+        row.add_suffix(&rm);
+
+        let handle = gtk::Image::builder()
+            .icon_name("list-drag-handle-symbolic")
+            .tooltip_text("Drag to reorder")
+            .css_classes(["dim-label"])
+            .build();
+        handle.set_cursor_from_name(Some("grab"));
+        row.add_prefix(&handle);
+        let drag = gtk::DragSource::builder().actions(gtk::gdk::DragAction::MOVE).build();
+        drag.connect_prepare(move |_, _, _| Some(gtk::gdk::ContentProvider::for_value(&(index as i32).to_value())));
+        let r = row.clone();
+        drag.connect_drag_begin(move |src, _| {
+            let snap = gtk::WidgetPaintable::new(Some(&r));
+            src.set_icon(Some(&snap), 0, 0);
+            r.add_css_class("dragging");
+        });
+        let r = row.clone();
+        drag.connect_drag_end(move |_, _, _| r.remove_css_class("dragging"));
+        row.add_controller(drag);
+
+        let drop = gtk::DropTarget::new(i32::static_type(), gtk::gdk::DragAction::MOVE);
+        let t = self.clone();
+        drop.connect_drop(move |_, value, _, _| {
+            let Ok(from) = value.get::<i32>() else { return false };
+            if from as i64 == index {
+                return false;
+            }
+            t.queue_edit(json!({"cmd": "moveInQueue", "from": from, "to": index}));
+            true
+        });
+        let r = row.clone();
+        drop.connect_enter(move |_, _, _| {
+            r.add_css_class("drop-target");
+            gtk::gdk::DragAction::MOVE
+        });
+        let r = row.clone();
+        drop.connect_leave(move |_| r.remove_css_class("drop-target"));
+        row.add_controller(drop);
+    }
+
+    /// Send a queue-editing command, then show the new queue.
+    fn queue_edit(self: &Rc<Self>, cmd: Value) {
+        let t = self.clone();
+        glib::spawn_future_local(async move {
+            if let Err(e) = t.engine.request(cmd).await {
+                t.toast(&format!("Couldn't change the queue: {e}"));
+            }
+            t.refresh_queue();
         });
     }
 
@@ -2072,6 +2130,7 @@ impl App {
         ui.set_quality.set_selected(quality_index(c.playback.quality));
         ui.set_crossfade.set_value(c.playback.crossfade_secs());
         ui.set_low_memory.set_active(c.ui.low_memory);
+        ui.set_artwork_accent.set_active(c.ui.artwork_accent);
         ui.set_discord.set_active(c.discord.enabled);
         ui.set_discord_id.set_text(&c.discord.client_id);
         ui.set_lastfm.set_active(c.lastfm.enabled);
@@ -2101,6 +2160,7 @@ impl App {
             c.apple.private_key_path = ui.set_p8.text().trim().to_string();
             c.apple.origin = ui.set_origin.text().trim().to_string();
             c.ui.low_memory = ui.set_low_memory.is_active();
+            c.ui.artwork_accent = ui.set_artwork_accent.is_active();
             c.discord.enabled = ui.set_discord.is_active();
             c.discord.client_id = ui.set_discord_id.text().trim().to_string();
             c.lastfm.enabled = ui.set_lastfm.is_active();
@@ -2126,6 +2186,8 @@ impl App {
         ui.set_lastfm_pass.set_text("");
         self.integ.send(IntegMsg::Reconfigure(self.cfg.borrow().clone(), (!password.is_empty()).then_some(password)));
         self.set_autoplay_mode(ui.set_autoplay.selected());
+        let cur = self.current.borrow().clone();
+        self.update_accent(cur.as_ref());
         if engine_changed {
             self.start_engine();
         }
@@ -2203,6 +2265,7 @@ impl App {
     }
 
     pub fn shutdown(&self) {
+        self.save_session();
         self.tray.clear_sync();
         self.finish_track_accounting();
         self.integ.send(IntegMsg::Clear);

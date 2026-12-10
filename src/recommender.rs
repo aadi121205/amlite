@@ -131,6 +131,7 @@ impl Candidate {
             genres: self.genres.clone(),
             artist_id: self.artist_id.clone(),
             album_id: String::new(),
+            catalog_id: String::new(),
         }
     }
 }

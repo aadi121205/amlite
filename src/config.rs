@@ -34,6 +34,7 @@ crossfade = 6.0                # seconds of fade-out/fade-in between songs, 0 = 
 
 [ui]
 low_memory = true              # software (cairo) rendering: ~50-100 MB less RAM, a bit more CPU
+artwork_accent = true          # tint the accent colour with the playing song's artwork
 
 [discord]
 enabled = false
@@ -216,11 +217,13 @@ impl PlaybackConfig {
 pub struct UiConfig {
     /// Use GTK's cairo (software) renderer instead of GL/Vulkan: much less RAM, more CPU.
     pub low_memory: bool,
+    /// Tint the accent colour with the playing song's artwork.
+    pub artwork_accent: bool,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        UiConfig { low_memory: true }
+        UiConfig { low_memory: true, artwork_accent: true }
     }
 }
 

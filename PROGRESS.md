@@ -155,6 +155,22 @@
 - [x] Engine: library songs get catalog album/artist ids (one `songs?ids=` lookup per queue change)
 - [x] Tests: Rust all pass, engine 14/14 (+ real QtWebEngine stub test), clippy 0 warnings, click tour 55/55
 
+### Done (0.1.2: library editing, artist pages, Now Playing)
+- [x] Artist pages: top songs, latest release, albums, singles & EPs, similar artists; Play / Shuffle / Station
+- [x] Song "⋯" menu: play next/later, start station, go to album/artist, add to library, add to playlist (or a new one), love / suggest less; album & playlist pages get Add to Library and ♥
+- [x] Up Next: drag to reorder, remove, clear (engine `removeFromQueue` / `moveInQueue` / `clearQueue` via MusicKit's `queue.spliceQueueItems`)
+- [x] Search: recent searches, suggestions, Top Results row
+- [x] Keyboard shortcuts (menu → Keyboard Shortcuts)
+- [x] Full-screen Now Playing (F11) with word-by-word lyrics; mini player (Ctrl+Shift+M)
+- [x] Accent colour from the artwork (`[ui] artwork_accent`)
+- [x] Radio page; For You in rows (Made for You, On Repeat, Recently Played, recommendations)
+- [x] Sleep timer; resume the last queue paused at the saved position (`setQueue` `startTime` + `paused`)
+- [x] Back navigation re-opens pages (routes) instead of re-showing a refilled widget
+- [x] Not feasible: Sound Check (MusicKit has none). EQ via Web Audio probably works with Widevine but is untested on a real account, so it's not shipped
+- [x] Not done: music videos (the engine is windowless, so they would be audio only)
+- [ ] Unverified on a real account: library/playlist writes, ratings, stations, queue editing during real playback, resume
+- [x] Tests: Rust 83, engine 24/24, clippy 0 warnings, click tour 58/58
+
 ### Memory
 - **Total: about 230 MB** (UI 32 MB + engine 199 MB), with MusicKit loaded on a real token
 - For comparison, Cider on the same machine: about 511 MB (233 MB resident + 278 MB swapped)

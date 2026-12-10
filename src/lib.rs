@@ -10,5 +10,8 @@ pub mod lastfm;
 pub mod lyrics;
 pub mod model;
 pub mod mpris;
+pub mod palette;
 pub mod recommender;
+pub mod search_history;
+pub mod session;
 pub mod traylyric;

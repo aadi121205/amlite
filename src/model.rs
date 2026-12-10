@@ -15,6 +15,9 @@ pub struct TrackInfo {
     pub genres: Vec<String>,
     pub artist_id: String,
     pub album_id: String,
+    /// Catalog id of a library song (`i.…` ids); empty when `id` is already a catalog id.
+    #[serde(default)]
+    pub catalog_id: String,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -39,6 +42,7 @@ impl TrackInfo {
                 .unwrap_or_default(),
             artist_id: s(v, "artistId"),
             album_id: s(v, "albumId"),
+            catalog_id: s(v, "catalogId"),
         }
     }
 
@@ -67,7 +71,19 @@ impl TrackInfo {
                 .unwrap_or_default(),
             artist_id: rel_id("artists"),
             album_id: rel_id("albums"),
+            catalog_id: a
+                .pointer("/playParams/catalogId")
+                .and_then(Value::as_str)
+                .filter(|c| *c != s(r, "id"))
+                .unwrap_or_default()
+                .to_string(),
         }
+    }
+
+    /// The id to use with catalog / ratings / library-add endpoints: the catalog id when the
+    /// song is known in the catalog, else `id`.
+    pub fn catalog_or_id(&self) -> &str {
+        if self.catalog_id.is_empty() { &self.id } else { &self.catalog_id }
     }
 
     pub fn artwork(&self, size: u32) -> String {
