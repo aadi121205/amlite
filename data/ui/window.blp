@@ -13,6 +13,8 @@ Adw.ApplicationWindow window {
 
     setters {
       split.collapsed: true;
+      queue_split.collapsed: true;
+      lyrics_split.collapsed: true;
       volume_scale.visible: false;
       autoplay_dropdown.visible: false;
     }
@@ -20,6 +22,108 @@ Adw.ApplicationWindow window {
 
   content: Adw.ToastOverlay toasts {
     Adw.ToolbarView {
+      bottom-bar-style: flat;
+
+      content: Adw.OverlaySplitView queue_split {
+        sidebar-position: end;
+        show-sidebar: bind queue_toggle.active bidirectional;
+        min-sidebar-width: 300;
+        max-sidebar-width: 380;
+        sidebar-width-fraction: 0.3;
+
+        sidebar: Adw.ToolbarView {
+          styles [
+            "side-panel",
+          ]
+
+          [top]
+          Adw.HeaderBar {
+            show-start-title-buttons: false;
+            show-end-title-buttons: false;
+
+            title-widget: Label {
+              label: "Up Next";
+
+              styles [
+                "heading",
+              ]
+            };
+          }
+
+          content: ScrolledWindow queue_scroll {
+            hscrollbar-policy: never;
+
+            Box {
+              orientation: vertical;
+              spacing: 8;
+              margin-start: 8;
+              margin-end: 8;
+              margin-top: 4;
+              margin-bottom: 12;
+
+              Label queue_mode_label {
+                xalign: 0;
+                wrap: true;
+                margin-start: 4;
+
+                styles [
+                  "dim-label",
+                  "caption",
+                ]
+              }
+
+              ListBox queue_list {
+                selection-mode: none;
+
+                styles [
+                  "boxed-list",
+                  "compact-list",
+                ]
+              }
+            }
+          };
+        };
+
+        content: Adw.OverlaySplitView lyrics_split {
+        sidebar-position: end;
+        show-sidebar: bind lyrics_toggle.active bidirectional;
+        min-sidebar-width: 300;
+        max-sidebar-width: 440;
+        sidebar-width-fraction: 0.34;
+
+        sidebar: Adw.ToolbarView {
+          styles [
+            "side-panel",
+          ]
+
+          [top]
+          Adw.HeaderBar {
+            show-start-title-buttons: false;
+            show-end-title-buttons: false;
+
+            title-widget: Label {
+              label: "Lyrics";
+
+              styles [
+                "heading",
+              ]
+            };
+          }
+
+          content: ScrolledWindow lyrics_scroll {
+            hscrollbar-policy: never;
+
+            Box lyrics_box {
+              orientation: vertical;
+              spacing: 12;
+              margin-start: 18;
+              margin-end: 18;
+              margin-top: 24;
+              margin-bottom: 200;
+            }
+          };
+        };
+
       content: Adw.NavigationSplitView split {
         min-sidebar-width: 200;
         max-sidebar-width: 240;
@@ -41,6 +145,9 @@ Adw.ApplicationWindow window {
             content: ScrolledWindow {
               hscrollbar-policy: never;
 
+              Box {
+              orientation: vertical;
+
               ListBox sidebar_list {
                 styles [
                   "navigation-sidebar",
@@ -54,6 +161,28 @@ Adw.ApplicationWindow window {
                   [prefix]
                   Image {
                     icon-name: "system-search-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  activatable: true;
+                  name: "explore";
+                  title: "Explore";
+
+                  [prefix]
+                  Image {
+                    icon-name: "web-browser-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  activatable: true;
+                  name: "curated";
+                  title: "Apple Music Playlists";
+
+                  [prefix]
+                  Image {
+                    icon-name: "view-grid-symbolic";
                   }
                 }
 
@@ -122,39 +251,27 @@ Adw.ApplicationWindow window {
                     icon-name: "view-list-symbolic";
                   }
                 }
+              }
 
-                Adw.ActionRow {
-                  activatable: true;
-                  name: "queue";
-                  title: "Queue";
+              Label sidebar_playlists_header {
+                label: "Your Playlists";
+                xalign: 0;
+                margin-start: 18;
+                margin-top: 12;
+                margin-bottom: 3;
+                visible: false;
 
-                  [prefix]
-                  Image {
-                    icon-name: "view-list-bullet-symbolic";
-                  }
-                }
+                styles [
+                  "heading",
+                  "dim-label",
+                ]
+              }
 
-                Adw.ActionRow {
-                  activatable: true;
-                  name: "lyrics";
-                  title: "Lyrics";
-
-                  [prefix]
-                  Image {
-                    icon-name: "format-justify-center-symbolic";
-                  }
-                }
-
-                Adw.ActionRow {
-                  activatable: true;
-                  name: "settings";
-                  title: "Settings";
-
-                  [prefix]
-                  Image {
-                    icon-name: "emblem-system-symbolic";
-                  }
-                }
+              ListBox sidebar_playlists {
+                styles [
+                  "navigation-sidebar",
+                ]
+              }
               }
             };
           };
@@ -411,69 +528,21 @@ Adw.ApplicationWindow window {
                 };
               }
 
-              StackPage {
-                name: "queue";
 
-                child: ScrolledWindow {
-                  hscrollbar-policy: never;
-
-                  Adw.Clamp {
-                    maximum-size: 900;
-
-                    Box {
-                      orientation: vertical;
-                      spacing: 12;
-                      margin-start: 12;
-                      margin-end: 12;
-                      margin-top: 12;
-                      margin-bottom: 24;
-
-                      Label {
-                        label: "Queue";
-                        xalign: 0;
-
-                        styles [
-                          "title-1",
-                        ]
-                      }
-
-                      Label queue_mode_label {
-                        xalign: 0;
-
-                        styles [
-                          "dim-label",
-                        ]
-                      }
-
-                      ListBox queue_list {
-                        selection-mode: none;
-
-                        styles [
-                          "boxed-list",
-                        ]
-                      }
-                    }
-                  }
-                };
-              }
 
               StackPage {
-                name: "lyrics";
+                name: "browse";
 
-                child: ScrolledWindow lyrics_scroll {
+                child: ScrolledWindow browse_scroll {
                   hscrollbar-policy: never;
 
-                  Adw.Clamp {
-                    maximum-size: 760;
-
-                    Box lyrics_box {
-                      orientation: vertical;
-                      spacing: 14;
-                      margin-start: 24;
-                      margin-end: 24;
-                      margin-top: 48;
-                      margin-bottom: 240;
-                    }
+                  Box browse_box {
+                    orientation: vertical;
+                    spacing: 10;
+                    margin-start: 12;
+                    margin-end: 12;
+                    margin-top: 12;
+                    margin-bottom: 24;
                   }
                 };
               }
@@ -525,6 +594,19 @@ Adw.ApplicationWindow window {
                           "Apple Music autoplay",
                           "amlite Mix (local recommender)",
                         ]
+                      };
+                    }
+
+                    Adw.SpinRow set_crossfade {
+                      title: "Crossfade";
+                      subtitle: "Seconds to fade out the end of a song and fade in the next (0 = off)";
+                      digits: 0;
+
+                      adjustment: Adjustment {
+                        lower: 0;
+                        upper: 12;
+                        step-increment: 1;
+                        page-increment: 2;
                       };
                     }
 
@@ -603,48 +685,67 @@ Adw.ApplicationWindow window {
           };
         };
       };
+      };
+      };
 
       [bottom]
       Box player_bar {
-        spacing: 12;
+        spacing: 10;
 
         styles [
           "player-bar",
         ]
 
-        Image now_art {
-          pixel-size: 52;
-          overflow: hidden;
+        Button now_button {
+          tooltip-text: "Go to album";
+          hexpand: true;
+          halign: start;
           valign: center;
+          width-request: 180;
 
           styles [
-            "art",
+            "flat",
+            "now-button",
           ]
-        }
 
-        Box {
-          orientation: vertical;
-          valign: center;
-          width-request: 160;
-          hexpand: true;
+          Box {
+            spacing: 10;
 
-          Label now_title {
-            xalign: 0;
-            ellipsize: end;
-            label: "Not playing";
+            Image now_art {
+              pixel-size: 44;
+              overflow: hidden;
+              valign: center;
 
-            styles [
-              "track-title",
-            ]
-          }
+              styles [
+                "art",
+              ]
+            }
 
-          Label now_artist {
-            xalign: 0;
-            ellipsize: end;
+            Box {
+              orientation: vertical;
+              valign: center;
 
-            styles [
-              "track-sub",
-            ]
+              Label now_title {
+                xalign: 0;
+                ellipsize: end;
+                max-width-chars: 28;
+                label: "Not playing";
+
+                styles [
+                  "track-title",
+                ]
+              }
+
+              Label now_artist {
+                xalign: 0;
+                ellipsize: end;
+                max-width-chars: 32;
+
+                styles [
+                  "track-sub",
+                ]
+              }
+            }
           }
         }
 
@@ -742,12 +843,34 @@ Adw.ApplicationWindow window {
 
         Box {
           valign: center;
-          spacing: 6;
+          spacing: 4;
           hexpand: true;
           halign: end;
 
+          ToggleButton lyrics_toggle {
+            icon-name: "format-justify-center-symbolic";
+            tooltip-text: "Lyrics";
+
+            styles [
+              "flat",
+            ]
+          }
+
+          ToggleButton queue_toggle {
+            icon-name: "view-list-bullet-symbolic";
+            tooltip-text: "Queue";
+
+            styles [
+              "flat",
+            ]
+          }
+
           DropDown autoplay_dropdown {
             tooltip-text: "Autoplay";
+
+            styles [
+              "flat",
+            ]
 
             model: StringList {
               strings [
@@ -763,7 +886,7 @@ Adw.ApplicationWindow window {
           }
 
           Scale volume_scale {
-            width-request: 100;
+            width-request: 90;
 
             adjustment: Adjustment volume_adj {
               lower: 0;
@@ -780,6 +903,11 @@ Adw.ApplicationWindow window {
 
 menu app_menu {
   section {
+    item {
+      label: "Settings";
+      action: "app.settings";
+    }
+
     item {
       label: "Sign out";
       action: "app.signout";

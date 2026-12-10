@@ -43,6 +43,15 @@ pub struct Ui {
     toasts: adw::ToastOverlay,
     split: adw::NavigationSplitView,
     sidebar_list: gtk::ListBox,
+    sidebar_playlists: gtk::ListBox,
+    sidebar_playlists_header: gtk::Label,
+    queue_split: adw::OverlaySplitView,
+    lyrics_split: adw::OverlaySplitView,
+    queue_toggle: gtk::ToggleButton,
+    lyrics_toggle: gtk::ToggleButton,
+    now_button: gtk::Button,
+    browse_box: gtk::Box,
+    browse_scroll: gtk::ScrolledWindow,
     content_page: adw::NavigationPage,
     back_button: gtk::Button,
     account_button: gtk::Button,
@@ -91,6 +100,7 @@ pub struct Ui {
     set_origin: adw::EntryRow,
     set_autoplay: adw::ComboRow,
     set_quality: adw::ComboRow,
+    set_crossfade: adw::SpinRow,
     set_low_memory: adw::SwitchRow,
     set_discord: adw::SwitchRow,
     set_discord_id: adw::EntryRow,
@@ -233,6 +243,15 @@ impl App {
             toasts: o!("toasts"),
             split: o!("split"),
             sidebar_list: o!("sidebar_list"),
+            sidebar_playlists: o!("sidebar_playlists"),
+            sidebar_playlists_header: o!("sidebar_playlists_header"),
+            queue_split: o!("queue_split"),
+            lyrics_split: o!("lyrics_split"),
+            queue_toggle: o!("queue_toggle"),
+            lyrics_toggle: o!("lyrics_toggle"),
+            now_button: o!("now_button"),
+            browse_box: o!("browse_box"),
+            browse_scroll: o!("browse_scroll"),
             content_page: o!("content_page"),
             back_button: o!("back_button"),
             account_button: o!("account_button"),
@@ -280,6 +299,7 @@ impl App {
             set_origin: o!("set_origin"),
             set_autoplay: o!("set_autoplay"),
             set_quality: o!("set_quality"),
+            set_crossfade: o!("set_crossfade"),
             set_low_memory: o!("set_low_memory"),
             set_discord: o!("set_discord"),
             set_discord_id: o!("set_discord_id"),
@@ -417,6 +437,7 @@ impl App {
         ui.status_alt_button.set_visible(matches!(action, StatusAction::SignIn | StatusAction::Restart));
         ui.content_page.set_title(if self.authorized.get() { "amlite" } else { "Sign in" });
         ui.sidebar_list.unselect_all();
+        ui.sidebar_playlists.unselect_all();
         // The header "Sign in" button is redundant while the sign-in page is showing.
         ui.account_button.set_visible(false);
         ui.stack.set_visible_child_name("status");
@@ -470,6 +491,9 @@ impl App {
                 .build()
                 .present(Some(&t.ui.window));
         }));
+        let t = self.clone();
+        add_action("settings", Box::new(move || t.navigate("settings")));
+        app.set_accels_for_action("app.settings", &["<Control>comma"]);
         let a = app.clone();
         add_action("quit", Box::new(move || a.quit()));
         app.set_accels_for_action("app.quit", &["<Control>q"]);
@@ -481,6 +505,32 @@ impl App {
         ui.sidebar_list.connect_row_activated(move |_, row| {
             t.navigate(row.widget_name().as_str());
         });
+        // Library playlists listed under "Your Playlists": the row's name is the playlist id.
+        let t = self.clone();
+        ui.sidebar_playlists.connect_row_activated(move |_, row| {
+            t.open_sidebar_playlist(row.widget_name().as_str());
+        });
+
+        // Right-side panels (toggled from the play bar): fill them as they open.
+        let t = self.clone();
+        ui.queue_split.connect_show_sidebar_notify(move |s| {
+            if s.shows_sidebar() {
+                t.refresh_queue();
+            }
+        });
+        let t = self.clone();
+        ui.lyrics_split.connect_show_sidebar_notify(move |s| {
+            if s.shows_sidebar() {
+                t.cur_line.set(None);
+                // after the panel has been allocated, so the current line can be scrolled to
+                let t2 = t.clone();
+                glib::idle_add_local_once(move || t2.update_lyric_line(t2.position.get()));
+            }
+        });
+
+        // Now playing (art + title) opens the song's album.
+        let t = self.clone();
+        ui.now_button.connect_clicked(move |_| t.open_current_album());
         // "Library" heading above the first library row.
         ui.sidebar_list.set_header_func(|row, _| {
             if row.widget_name() == "recently-added" {
@@ -562,6 +612,8 @@ impl App {
         // Audio quality applies (and saves) immediately, like autoplay.
         let t = self.clone();
         ui.set_quality.connect_selected_notify(move |r| t.set_quality(r.selected()));
+        let t = self.clone();
+        ui.set_crossfade.connect_value_notify(move |r| t.set_crossfade(r.value()));
 
         // Settings
         let t = self.clone();
@@ -583,6 +635,24 @@ impl App {
         }
         if self.engine_ready.get() && !self.needs_token.get() {
             self.engine.send(json!({"cmd": "setQuality", "quality": q.as_str()}));
+        }
+    }
+
+    fn set_crossfade(self: &Rc<Self>, secs: f64) {
+        let secs = secs.clamp(0.0, amlite::config::MAX_CROSSFADE).round();
+        {
+            let mut c = self.cfg.borrow_mut();
+            if (c.playback.crossfade - secs).abs() < 0.01 {
+                return;
+            }
+            c.playback.crossfade = secs;
+            if let Err(e) = c.save() {
+                drop(c);
+                self.toast(&format!("Couldn't save settings: {e}"));
+            }
+        }
+        if self.engine_ready.get() && !self.needs_token.get() {
+            self.engine.send(json!({"cmd": "setCrossfade", "seconds": secs}));
         }
     }
 
@@ -698,11 +768,18 @@ impl App {
         self.authorized.set(yes);
         self.ui.account_button.set_visible(!yes);
         if yes {
+            if changed {
+                self.load_sidebar_playlists();
+            }
             if changed || self.ui.stack.visible_child_name().as_deref() == Some("status") {
                 self.navigate("foryou");
             }
-        } else if !self.signin_pending.get() {
-            self.show_signin_page();
+        } else {
+            self.ui.sidebar_playlists.remove_all();
+            self.ui.sidebar_playlists_header.set_visible(false);
+            if !self.signin_pending.get() {
+                self.show_signin_page();
+            }
         }
     }
 
@@ -723,6 +800,10 @@ impl App {
                     let q = self.cfg.borrow().playback.quality;
                     if ev["quality"].as_str().is_some_and(|s| s != q.as_str()) {
                         self.engine.send(json!({"cmd": "setQuality", "quality": q.as_str()}));
+                    }
+                    let cf = self.cfg.borrow().playback.crossfade_secs();
+                    if ev["crossfade"].as_f64().is_none_or(|v| (v - cf).abs() > 0.01) {
+                        self.engine.send(json!({"cmd": "setCrossfade", "seconds": cf}));
                     }
                 }
                 let authorized = ev["authorized"].as_bool().unwrap_or(false);
@@ -769,7 +850,7 @@ impl App {
             "queue" => {
                 self.queue_pos.set(ev["position"].as_i64().unwrap_or(-1));
                 self.queue_len.set(ev["length"].as_i64().unwrap_or(0));
-                if self.ui.stack.visible_child_name().as_deref() == Some("queue") {
+                if self.ui.queue_split.shows_sidebar() {
                     self.refresh_queue();
                 }
                 crate::autoplay::maybe_fill(self);
@@ -862,6 +943,16 @@ impl App {
 
     fn on_item(self: &Rc<Self>, item: Option<TrackInfo>) {
         if item.as_ref().map(|t| &t.id) == self.current.borrow().as_ref().map(|t| &t.id) {
+            // Same track re-reported (e.g. a library song once its catalog album/artist ids are
+            // known): keep the richer ids, nothing else changes.
+            if let (Some(new), Some(cur)) = (item, self.current.borrow_mut().as_mut()) {
+                if !new.album_id.is_empty() {
+                    cur.album_id = new.album_id;
+                }
+                if !new.artist_id.is_empty() {
+                    cur.artist_id = new.artist_id;
+                }
+            }
             return;
         }
         self.finish_track_accounting();
@@ -904,7 +995,7 @@ impl App {
                 self.render_lyrics();
             }
         }
-        if self.ui.stack.visible_child_name().as_deref() == Some("queue") {
+        if self.ui.queue_split.shows_sidebar() {
             self.refresh_queue();
         }
     }
@@ -995,7 +1086,7 @@ impl App {
         self.cur_line.set(idx);
         if let Some(lbl) = idx.and_then(|i| labels.get(i)) {
             lbl.add_css_class("current");
-            if self.ui.stack.visible_child_name().as_deref() == Some("lyrics")
+            if self.ui.lyrics_split.shows_sidebar()
                 && let Some(p) = lbl.compute_point(&self.ui.lyrics_box, &gtk::graphene::Point::new(0.0, 0.0)) {
                     let adj = self.ui.lyrics_scroll.vadjustment();
                     let target = p.y() as f64 - adj.page_size() * 0.35;
@@ -1007,6 +1098,13 @@ impl App {
     // ───────────────────────────── navigation ─────────────────────────────
 
     pub fn navigate(self: &Rc<Self>, page: &str) {
+        // Queue and lyrics are side panels, not pages: (re)open the panel and stay put.
+        match page {
+            "queue" => return self.ui.queue_toggle.set_active(true),
+            "lyrics" => return self.ui.lyrics_toggle.set_active(true),
+            _ => {}
+        }
+        self.ui.sidebar_playlists.unselect_all();
         self.nav_back.borrow_mut().clear();
         self.ui.back_button.set_visible(false);
         self.ui.account_button.set_visible(!self.authorized.get() && !self.signin_pending.get());
@@ -1024,19 +1122,19 @@ impl App {
         self.ui.split.set_show_content(true);
         let title = match page {
             "search" => "Search",
+            "explore" => "Explore",
+            "curated" => "Apple Music Playlists",
             "foryou" => "For You",
             "recent" => "Recently Played",
             "recently-added" => "Recently Added",
             "songs" => "Songs",
             "albums" => "Albums",
             "playlists" => "Playlists",
-            "queue" => "Queue",
-            "lyrics" => "Lyrics",
             "settings" => "Settings",
             _ => "amlite",
         };
         self.ui.content_page.set_title(title);
-        let needs_auth = !matches!(page, "settings" | "lyrics" | "queue");
+        let needs_auth = page != "settings";
         if needs_auth && !self.authorized.get() {
             self.set_authorized(false);
             return;
@@ -1047,6 +1145,8 @@ impl App {
                 self.ui.search_entry.grab_focus();
             }
             "foryou" => self.open_for_you(),
+            "explore" => self.open_explore(None),
+            "curated" => self.open_curated(),
             "recent" => self.open_songs_list(
                 "Recently Played",
                 "/v1/me/recent/played/tracks",
@@ -1061,15 +1161,6 @@ impl App {
             "albums" => self.open_grid("Albums", "/v1/me/library/albums", json!({"limit": 100})),
             "playlists" => {
                 self.open_grid("Playlists", "/v1/me/library/playlists", json!({"limit": 100}))
-            }
-            "queue" => {
-                self.ui.stack.set_visible_child_name("queue");
-                self.refresh_queue();
-            }
-            "lyrics" => {
-                self.ui.stack.set_visible_child_name("lyrics");
-                self.cur_line.set(None);
-                self.update_lyric_line(self.position.get());
             }
             "settings" => {
                 self.load_settings_into_form();
@@ -1579,6 +1670,296 @@ impl App {
         });
     }
 
+
+    // ───────────────────────────── sidebar playlists ─────────────────────────────
+
+    /// List the user's library playlists under "Your Playlists" in the sidebar.
+    fn load_sidebar_playlists(self: &Rc<Self>) {
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let mut path = "/v1/me/library/playlists".to_string();
+            let mut params = json!({"limit": 100});
+            let mut rows: Vec<(String, String)> = Vec::new();
+            // A few pages at most: the sidebar is for quick access, the Playlists page has all.
+            for _ in 0..5 {
+                let Ok(v) = this.engine.api(&path, params).await else { break };
+                for r in v["data"].as_array().into_iter().flatten() {
+                    let id = r["id"].as_str().unwrap_or("");
+                    let name = r.pointer("/attributes/name").and_then(Value::as_str).unwrap_or("Untitled");
+                    if !id.is_empty() {
+                        rows.push((id.to_string(), name.to_string()));
+                    }
+                }
+                match v["next"].as_str() {
+                    Some(n) => (path, params) = with_limit(split_next(n), 100),
+                    None => break,
+                }
+            }
+            if !this.authorized.get() {
+                return;
+            }
+            let list = &this.ui.sidebar_playlists;
+            list.remove_all();
+            for (id, name) in &rows {
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(name))
+                    .title_lines(1)
+                    .activatable(true)
+                    .tooltip_text(name)
+                    .build();
+                row.set_widget_name(id);
+                row.add_prefix(&gtk::Image::from_icon_name("media-playlist-consecutive-symbolic"));
+                list.append(&row);
+            }
+            this.ui.sidebar_playlists_header.set_visible(!rows.is_empty());
+        });
+    }
+
+    fn open_sidebar_playlist(self: &Rc<Self>, id: &str) {
+        if !self.authorized.get() {
+            return self.set_authorized(false);
+        }
+        self.ui.sidebar_list.unselect_all();
+        self.ui.split.set_show_content(true);
+        self.open_container("playlist", id, true);
+        // Opened from the sidebar: a top-level page, nothing to go back to.
+        self.nav_back.borrow_mut().clear();
+        self.ui.back_button.set_visible(false);
+    }
+
+    // ───────────────────────────── now playing → album ─────────────────────────────
+
+    /// Open the album of the song that's playing (library or catalog).
+    fn open_current_album(self: &Rc<Self>) {
+        let Some(t) = self.current.borrow().clone() else { return };
+        if !self.authorized.get() {
+            return;
+        }
+        self.ui.split.set_show_content(true);
+        if !t.album_id.is_empty() {
+            let library = t.album_id.starts_with("l.");
+            return self.open_container("album", &t.album_id, library);
+        }
+        // No album id on the item: ask the API which album the song is on.
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let (path, library) = if t.id.starts_with("i.") {
+                (format!("/v1/me/library/songs/{}/albums", t.id), true)
+            } else {
+                (format!("/v1/catalog/{{{{storefrontId}}}}/songs/{}/albums", t.id), false)
+            };
+            let res = this.engine.api(&path, json!({})).await;
+            match res.as_ref().ok().and_then(|v| v.pointer("/data/0/id")).and_then(Value::as_str) {
+                Some(id) if this.current.borrow().as_ref().map(|c| &c.id) == Some(&t.id) => {
+                    this.open_container("album", id, library)
+                }
+                Some(_) => {}
+                None => this.toast(&format!("Couldn't find the album of “{}”", t.name)),
+            }
+        });
+    }
+
+    // ───────────────────────────── browse pages (Explore, Apple playlists) ─────────────────────────────
+
+    /// Clear the browse page and show it; returns the page generation for late answers.
+    fn reset_browse(&self, title: &str) -> u64 {
+        clear_box(&self.ui.browse_box);
+        let l = gtk::Label::builder().label(title).xalign(0.0).css_classes(["title-1"]).build();
+        self.ui.browse_box.append(&l);
+        self.ui.browse_scroll.vadjustment().set_value(0.0);
+        self.ui.stack.set_visible_child_name("browse");
+        self.new_page()
+    }
+
+    fn browse_heading(&self, title: &str) {
+        let l = gtk::Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .css_classes(["title-3", "browse-section"])
+            .build();
+        self.ui.browse_box.append(&l);
+    }
+
+    /// A horizontally scrolling row of cards.
+    fn browse_cards(self: &Rc<Self>, title: &str, items: &[Value]) {
+        if items.is_empty() {
+            return;
+        }
+        self.browse_heading(title);
+        let n = items.len() as u32;
+        let flow = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(true)
+            .min_children_per_line(n)
+            .max_children_per_line(n)
+            .column_spacing(6)
+            .valign(gtk::Align::Start)
+            .halign(gtk::Align::Start)
+            .build();
+        for r in items {
+            flow.append(&self.card(r, None));
+        }
+        let sc = gtk::ScrolledWindow::builder()
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .child(&flow)
+            .build();
+        self.ui.browse_box.append(&sc);
+    }
+
+    /// Top-songs chart as a compact track list (row click plays from there).
+    fn browse_songs(self: &Rc<Self>, title: &str, items: &[Value]) {
+        let songs: Vec<TrackInfo> = items.iter().map(TrackInfo::from_resource).collect();
+        if songs.is_empty() {
+            return;
+        }
+        self.browse_heading(title);
+        let lb = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .build();
+        let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
+        for (i, s) in songs.iter().enumerate() {
+            let (e, ids) = (self.engine.clone(), ids.clone());
+            lb.append(&self.track_row(s, move || {
+                e.send(json!({"cmd": "setQueue", "kind": "songs", "ids": ids, "startIndex": i}))
+            }));
+        }
+        self.ui.browse_box.append(&lb);
+    }
+
+    fn browse_failed(&self, msg: &str) {
+        let l = gtk::Label::builder().label(msg).xalign(0.0).wrap(true).css_classes(["dim-label"]).build();
+        self.ui.browse_box.append(&l);
+        self.toast(msg);
+    }
+
+    /// Top-level genres (id, name) from the catalog, "Music" itself left out.
+    async fn genres(&self, max: usize) -> Vec<(String, String)> {
+        let Ok(v) = self.engine.api("/v1/catalog/{{storefrontId}}/genres", json!({"limit": 50})).await else {
+            return Vec::new();
+        };
+        v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| g["id"].as_str() != Some("34"))
+            .filter_map(|g| Some((g["id"].as_str()?.to_string(), g.pointer("/attributes/name")?.as_str()?.to_string())))
+            .take(max)
+            .collect()
+    }
+
+    /// Explore: Apple Music charts (top songs, albums, playlists), overall or for one genre,
+    /// with genre buttons to switch.
+    fn open_explore(self: &Rc<Self>, genre: Option<(String, String)>) {
+        let title = match &genre {
+            Some((_, name)) => format!("Explore · {name}"),
+            None => "Explore".to_string(),
+        };
+        let page = self.reset_browse(&title);
+        self.ui.content_page.set_title(&title);
+        if genre.is_some() {
+            // The browse page is refilled in place, so "back" here means: all of Explore.
+            let b = gtk::Button::builder()
+                .label("All genres")
+                .halign(gtk::Align::Start)
+                .css_classes(["pill", "genre-chip"])
+                .build();
+            let t = self.clone();
+            b.connect_clicked(move |_| t.open_explore(None));
+            self.ui.browse_box.append(&b);
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let mut params = json!({"types": "songs,albums,playlists", "limit": 20});
+            if let Some((id, _)) = &genre {
+                params["genre"] = json!(id);
+            }
+            let res = this.engine.api("/v1/catalog/{{storefrontId}}/charts", params).await;
+            if this.page_gen.get() != page {
+                return;
+            }
+            match res {
+                Ok(v) => {
+                    let chart = |ty: &str| -> (String, Vec<Value>) {
+                        let c = v.pointer(&format!("/results/{ty}/0"));
+                        let name = c.and_then(|c| c["name"].as_str()).unwrap_or("").to_string();
+                        let data = c.and_then(|c| c["data"].as_array()).cloned().unwrap_or_default();
+                        (name, data)
+                    };
+                    let (name, songs) = chart("songs");
+                    let n = songs.len().min(10);
+                    this.browse_songs(if name.is_empty() { "Top Songs" } else { &name }, &songs[..n]);
+                    let (name, albums) = chart("albums");
+                    this.browse_cards(if name.is_empty() { "Top Albums" } else { &name }, &albums);
+                    let (name, pls) = chart("playlists");
+                    this.browse_cards(if name.is_empty() { "Top Playlists" } else { &name }, &pls);
+                }
+                Err(e) => return this.browse_failed(&format!("Couldn't load charts: {e}")),
+            }
+            if genre.is_none() {
+                let genres = this.genres(24).await;
+                if this.page_gen.get() != page || genres.is_empty() {
+                    return;
+                }
+                this.browse_heading("Genres");
+                let flow = gtk::FlowBox::builder()
+                    .selection_mode(gtk::SelectionMode::None)
+                    .min_children_per_line(2)
+                    .max_children_per_line(8)
+                    .column_spacing(6)
+                    .row_spacing(6)
+                    .build();
+                for g in genres {
+                    let b = gtk::Button::builder().label(&g.1).css_classes(["pill", "genre-chip"]).build();
+                    let t = this.clone();
+                    b.connect_clicked(move |_| t.open_explore(Some(g.clone())));
+                    flow.append(&gtk::FlowBoxChild::builder().child(&b).focusable(false).css_classes(["card-child"]).build());
+                }
+                this.ui.browse_box.append(&flow);
+            }
+        });
+    }
+
+    /// Apple Music's own (editorial) playlists: the top playlists overall and per genre.
+    fn open_curated(self: &Rc<Self>) {
+        let page = self.reset_browse("Apple Music Playlists");
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let top = this
+                .engine
+                .api("/v1/catalog/{{storefrontId}}/charts", json!({"types": "playlists", "limit": 24}))
+                .await;
+            if this.page_gen.get() != page {
+                return;
+            }
+            let playlists = |v: &Value| v.pointer("/results/playlists/0/data").and_then(Value::as_array).cloned().unwrap_or_default();
+            match &top {
+                Ok(v) => this.browse_cards("Top Playlists", &playlists(v)),
+                Err(e) => return this.browse_failed(&format!("Couldn't load Apple Music playlists: {e}")),
+            }
+            let mut seen: std::collections::HashSet<String> = top
+                .as_ref()
+                .map(|v| playlists(v).iter().filter_map(|p| p["id"].as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            for (gid, gname) in this.genres(10).await {
+                let res = this
+                    .engine
+                    .api("/v1/catalog/{{storefrontId}}/charts", json!({"types": "playlists", "genre": gid, "limit": 16}))
+                    .await;
+                if this.page_gen.get() != page {
+                    return;
+                }
+                let Ok(v) = res else { continue };
+                let items: Vec<Value> = playlists(&v)
+                    .into_iter()
+                    .filter(|p| seen.insert(p["id"].as_str().unwrap_or("").to_string()))
+                    .collect();
+                this.browse_cards(&gname, &items);
+            }
+        });
+    }
+
     // ───────────────────────────── search ─────────────────────────────
 
     pub fn search(self: &Rc<Self>, q: String) {
@@ -1687,6 +2068,7 @@ impl App {
         ui.set_origin.set_text(&c.apple.origin);
         ui.set_autoplay.set_selected(autoplay_index(c.playback.autoplay));
         ui.set_quality.set_selected(quality_index(c.playback.quality));
+        ui.set_crossfade.set_value(c.playback.crossfade_secs());
         ui.set_low_memory.set_active(c.ui.low_memory);
         ui.set_discord.set_active(c.discord.enabled);
         ui.set_discord_id.set_text(&c.discord.client_id);

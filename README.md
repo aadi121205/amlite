@@ -7,7 +7,7 @@ There's no Electron and no visible browser. The UI is fully native, and only a s
 windowless web engine handles Apple's DRM-protected audio.
 
 > [!WARNING]
-> **Beta release (0.1.0-beta.1).** amlite is beta software: expect bugs, rough edges and
+> **Beta release (0.2.0-beta.1).** amlite is beta software: expect bugs, rough edges and
 > changes between versions. Please [report issues](https://github.com/aadi121205/amlite/issues).
 
 > **Status:** early but usable day to day. Sign-in, library, search, playback, lyrics,
@@ -19,11 +19,16 @@ windowless web engine handles Apple's DRM-protected audio.
 - **Sign in with Apple.** No Apple Developer account is needed. amlite opens Apple's own
   sign-in window (password and 2FA go only to Apple) and remembers the session.
 - **Library:** songs, albums, playlists, recently played, plus a *For You* page
-  (recommendations and heavy rotation).
+  (recommendations and heavy rotation). Your playlists are listed in the sidebar.
+- **Explore:** Apple Music charts (top songs, albums, playlists), overall or per genre.
+- **Apple Music Playlists:** Apple's editorial playlists, overall and by genre.
 - **Search** across songs, albums, artists and playlists. Artist pages show top songs.
-- **Playback queue:** play next / play later, shuffle, repeat.
-- **Synced lyrics** from Apple, with [LRCLIB](https://lrclib.net) as a fallback. The
-  current line is highlighted, and clicking a line seeks to it.
+- **Now playing:** a floating play bar; click the artwork or title to open the song's album.
+- **Playback queue** in its own side panel (toggle it from the play bar): play next /
+  play later, shuffle, repeat.
+- **Crossfade:** the end of a song fades out and the next fades in (0–12 s, default 6).
+- **Synced lyrics** in their own side panel, from Apple, with [LRCLIB](https://lrclib.net)
+  as a fallback. The current line is highlighted, and clicking a line seeks to it.
 - **Autoplay** when the queue runs out:
   - **Apple autoplay** continues with Apple's station for the current song.
   - **amlite Mix** is a local recommender. It scores candidates from similar artists,
@@ -57,7 +62,7 @@ modules). Prebuilt `.deb` files are attached to the
 [GitHub releases](https://github.com/aadi121205/amlite/releases):
 
 ```sh
-sudo apt install ./amlite_0.1.0.beta.1_amd64.deb
+sudo apt install ./amlite_0.2.0.beta.1_amd64.deb
 ```
 
 ### Portable binary
@@ -66,9 +71,9 @@ Each release also has `amlite-<ver>-x86_64-linux.tar.gz`, a prebuilt binary plus
 engine. It needs GTK4 >= 4.18, libadwaita >= 1.7 and python3 with PySide6 QtWebEngine.
 
 ```sh
-tar xzf amlite-0.1.0-beta.1-x86_64-linux.tar.gz
-amlite-0.1.0-beta.1-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
-amlite-0.1.0-beta.1-x86_64-linux/install.sh --uninstall
+tar xzf amlite-0.2.0-beta.1-x86_64-linux.tar.gz
+amlite-0.2.0-beta.1-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
+amlite-0.2.0-beta.1-x86_64-linux/install.sh --uninstall
 ```
 
 **Widevine:** the engine needs the Widevine CDM for DRM playback. Installing Google
@@ -110,7 +115,7 @@ engine protocol and module contracts.
 
 ## Configuration
 
-Settings are in the app (**Settings** page) and in `~/.config/amlite/config.toml`:
+Settings are in the app (menu → **Settings**, or Ctrl+,) and in `~/.config/amlite/config.toml`:
 
 | Section | Key | Meaning |
 |---|---|---|
@@ -118,6 +123,7 @@ Settings are in the app (**Settings** page) and in `~/.config/amlite/config.toml
 | | `developer_token` / `team_id` + `key_id` + `private_key_path` | Use your own MusicKit developer token, or sign one from your Apple Developer `.p8` key |
 | `[playback]` | `autoplay` | `off` \| `apple` \| `mix` |
 | | `quality` | `high` (256 kbps) \| `standard` (64 kbps) |
+| | `crossfade` | Seconds of fade-out/fade-in between songs, `0` = off, max `12` (default `6`) |
 | `[ui]` | `low_memory` | Software (cairo) rendering: ~50–100 MB less RAM, slightly more CPU (default `true`) |
 | `[discord]` | `enabled`, `client_id` | Rich presence |
 | `[lastfm]` | `enabled`, `api_key`, `api_secret`, `username` | Scrobbling. The password is asked once in Settings and never stored |

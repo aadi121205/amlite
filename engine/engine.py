@@ -15,6 +15,7 @@ import argparse
 import base64
 import glob
 import json
+import math
 import os
 import queue
 import random
@@ -24,7 +25,7 @@ import sys
 import threading
 import time
 
-ENGINE_VERSION = "0.1.0"
+ENGINE_VERSION = "0.2.0"
 MUSICKIT_URL = "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
 DEFAULT_ORIGIN = "https://amlite.app/"
 
@@ -174,6 +175,29 @@ def playback_quality(cfg):
     """[playback].quality from the config dict; unknown/missing -> "high"."""
     q = str((cfg.get("playback") or {}).get("quality") or "").strip().lower()
     return q if q in QUALITY_BITRATE else "high"
+
+
+# [playback].crossfade: seconds of fade-out at the end of a track (and a fade-in of
+# min(N, 3) s at the start of the next one after an automatic advance). 0 = off.
+CROSSFADE_DEFAULT = 6.0
+CROSSFADE_MAX = 12.0
+FADE_IN_MAX = 3.0
+
+
+def clamp_crossfade(v):
+    """Number -> seconds clamped to 0..CROSSFADE_MAX; None if v is not a finite number."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    if v != v or v in (float("inf"), float("-inf")):
+        return None
+    return max(0.0, min(CROSSFADE_MAX, v))
+
+
+def playback_crossfade(cfg):
+    """[playback].crossfade from the config dict; missing/invalid -> 6 s, clamped to 0..12."""
+    v = clamp_crossfade((cfg.get("playback") or {}).get("crossfade"))
+    return CROSSFADE_DEFAULT if v is None else v
 
 
 def _b64url(b):
@@ -582,11 +606,156 @@ function mapItem(it) {
   };
   const cat = a.playParams && a.playParams.catalogId;
   if (cat && cat !== it.id) o.catalogId = String(cat);
+  // Library songs (i.xxx) only know library album/artist ids (l.xxx / r.xxx); use the
+  // catalog ones once enrichQueue has looked the catalog song up.
+  const ci = o.catalogId && catalogInfo.get(o.catalogId);
+  if (ci) {
+    if (ci.albumId) o.albumId = ci.albumId;
+    if (ci.artistId && (!o.artistId || String(o.artistId).startsWith('r.'))) o.artistId = ci.artistId;
+    if (!o.url && ci.url) o.url = ci.url;
+  }
   for (const k of Object.keys(o)) if (o[k] === undefined || o[k] === null) delete o[k];
   return o;
 }
 
 function num(x) { x = Number(x); return Number.isFinite(x) ? x : 0; }
+
+// ---- catalog info for library queue items ---------------------------------
+const catalogInfo = new Map();  // catalog song id -> {albumId, artistId, url}, or null while unknown
+let enrichPending = Promise.resolve();
+function libCatalogId(it) {
+  const pp = it && it.attributes && it.attributes.playParams;
+  const c = pp && pp.catalogId;
+  return c && String(c) !== String(it.id) ? String(c) : null;
+}
+// One /v1/catalog/{sf}/songs?ids=... lookup (<= 300 ids per request) for the library items
+// in the queue, so their Item carries the catalog albumId/artistId/url.
+function enrichQueue() {
+  const q = music && music.queue;
+  const want = [];
+  for (const it of (q && q.items) || []) {
+    const c = libCatalogId(it);
+    if (c && !catalogInfo.has(c)) { catalogInfo.set(c, null); want.push(c); }
+  }
+  if (!want.length) return enrichPending;
+  const sf = CFG.storefront || music.storefrontId || 'us';
+  const jobs = [];
+  for (let i = 0; i < want.length; i += 300) {
+    const chunk = want.slice(i, i + 300);
+    jobs.push(music.api.music('/v1/catalog/' + sf + '/songs', {ids: chunk.join(',')}).then((r) => {
+      const body = r && r.data !== undefined ? r.data : r;
+      for (const s of (body && body.data) || []) {
+        const m = mapItem(s);
+        catalogInfo.set(String(s.id), {albumId: m.albumId || null, artistId: m.artistId || null, url: m.url || null});
+      }
+    }).catch((e) => { for (const c of chunk) catalogInfo.delete(c); log('catalog lookup failed: ' + errMsg(e)); }));
+  }
+  const p = Promise.all([enrichPending].concat(jobs)).then(() => {
+    // the now-playing item may have been reported before its lookup finished
+    const it = music.nowPlayingItem;
+    const c = libCatalogId(it);
+    if (c && catalogInfo.get(c) && catalogInfo.get(c).albumId) {
+      const m = mapItem(it);
+      if (m.albumId !== lastItemAlbum) { lastItemAlbum = m.albumId; ev('item', {item: m}); }
+    }
+  });
+  enrichPending = p;
+  return p;
+}
+let lastItemAlbum;
+function emitItem() {
+  const m = mapItem(music.nowPlayingItem);
+  lastItemAlbum = m ? m.albumId : undefined;
+  ev('item', {item: m});
+}
+
+// ---- crossfade --------------------------------------------------------------
+// MusicKit JS has one player, so this is a fade-out over the last `secs` seconds of a
+// track and (after an automatic advance only) a fade-in over min(secs, 3) s of the next.
+// The fade multiplies the user's volume on the <audio>/<video> elements directly:
+// music.volume reads element.volume and MusicKit turns every element `volumechange`
+// into playbackVolumeDidChange, so the handler below filters out our own writes and
+// `volume` events always report the user's volume (fade.userVol).
+const FADE_IN_MAX = 3;
+const fade = {
+  secs: 0,           // configured fade length (0 = off)
+  userVol: 1,        // the user's volume
+  gain: 1,           // multiplier currently applied to the media elements
+  outSpan: null,     // fade-out running: seconds remaining when it started
+  inArmed: false,    // fade-in for the current item (set on a natural transition)
+  inStart: null,     // performance.now() of the fade-in's first playing tick
+  holdOff: false,    // user skip in flight: no fade-out, next item change is not natural
+  holdTimer: null,
+  timer: null,
+  lastEmitted: null,
+};
+function clampFade(x) {
+  if (typeof x !== 'number' || !Number.isFinite(x)) return null;
+  return Math.min(12, Math.max(0, x));
+}
+const fadeCurve = (x) => Math.sin(Math.min(1, Math.max(0, x)) * Math.PI / 2);  // equal-power
+function applyGain(g, force) {
+  g = Math.min(1, Math.max(0, g));
+  if (!force && Math.abs(g - fade.gain) < 0.002 && (g !== 1 || fade.gain === 1)) return;
+  fade.gain = g;
+  const v = fade.userVol * g;
+  for (const el of document.querySelectorAll('audio, video')) {
+    try { if (Math.abs(el.volume - v) > 0.0005) el.volume = v; } catch (e) {}
+  }
+}
+// MusicKit assigns the user's volume to a player before it starts an item; re-apply the
+// fade just before any element starts playing so a fade-in never begins with a blip.
+const origPlay = HTMLMediaElement.prototype.play;
+HTMLMediaElement.prototype.play = function () {
+  try {
+    if (fade.gain !== 1) { const v = fade.userVol * fade.gain; if (Math.abs(this.volume - v) > 0.0005) this.volume = v; }
+  } catch (e) {}
+  return origPlay.apply(this, arguments);
+};
+function emitVolume(v) {
+  if (fade.lastEmitted !== null && Math.abs(fade.lastEmitted - v) < 1e-4) return;
+  fade.lastEmitted = v;
+  ev('volume', {value: v});
+}
+function resetFade() {
+  fade.outSpan = null; fade.inArmed = false; fade.inStart = null;
+  applyGain(1);
+}
+function holdFade() {  // before a user skip
+  fade.holdOff = true;
+  clearTimeout(fade.holdTimer);
+  fade.holdTimer = setTimeout(() => { fade.holdOff = false; }, 4000);
+  resetFade();
+}
+function scheduleFade(ms) {
+  if (fade.timer !== null || !music || !music.isPlaying) return;
+  if (fade.secs <= 0 && fade.gain === 1 && !fade.inArmed) return;
+  fade.timer = setTimeout(fadeTick, ms === undefined ? 50 : ms);
+}
+function fadeTick() {
+  fade.timer = null;
+  if (!music) return;
+  const playing = !!music.isPlaying;
+  let gin = 1, gout = 1;
+  if (fade.inArmed) {
+    if (fade.inStart === null && playing) fade.inStart = performance.now();
+    const span = Math.min(fade.secs, FADE_IN_MAX);
+    const x = fade.inStart === null ? 0 : (span > 0 ? (performance.now() - fade.inStart) / 1000 / span : 1);
+    if (x >= 1) { fade.inArmed = false; fade.inStart = null; } else gin = fadeCurve(x);
+  }
+  const d = num(music.currentPlaybackDuration), t = num(music.currentPlaybackTime);
+  const rem = d - t;
+  const repeatOne = Number(music.repeatMode) === 1;
+  if (fade.outSpan !== null && (fade.holdOff || fade.secs <= 0 || repeatOne || rem > fade.outSpan + 0.5))
+    fade.outSpan = null;  // seeked back out of the window, skipped, or disabled
+  const win = Math.min(fade.secs, d / 3);
+  if (fade.outSpan === null && playing && !fade.holdOff && !repeatOne && fade.secs > 0 && d > 0 && t > 0 && rem <= win)
+    fade.outSpan = Math.max(0.05, rem);
+  if (fade.outSpan !== null) gout = fadeCurve(Math.max(0, rem) / fade.outSpan);
+  applyGain(gin * gout);
+  const busy = fade.inArmed || fade.outSpan !== null || rem < win + 1;
+  scheduleFade(busy ? 50 : 250);
+}
 function queueInfo() {
   const q = music && music.queue;
   if (!q) return {position: -1, length: 0};
@@ -605,15 +774,35 @@ function wire() {
   const on = (n, f) => music.addEventListener(n, (e) => { try { f(e); } catch (err) { log(n + ' handler: ' + errMsg(err)); } });
   on('playbackStateDidChange', (e) => {
     const s = (e && e.state !== undefined) ? e.state : music.playbackState;
-    ev('state', {state: stateName(s)});
+    const name = stateName(s);
+    ev('state', {state: name});
     sendTime(true);
+    if (name === 'completed' || name === 'stopped') resetFade();
+    else scheduleFade();
   });
   on('playbackTimeDidChange', () => sendTime(false));
   on('playbackDurationDidChange', () => sendTime(true));
-  on('nowPlayingItemDidChange', () => { ev('item', {item: mapItem(music.nowPlayingItem)}); ev('queue', queueInfo()); });
+  on('nowPlayingItemDidChange', () => {
+    // natural transition = the old item was fading out and nobody skipped
+    const natural = fade.outSpan !== null && !fade.holdOff && fade.secs > 0 && !!music.nowPlayingItem;
+    fade.holdOff = false; clearTimeout(fade.holdTimer);
+    fade.outSpan = null; fade.inArmed = natural; fade.inStart = null;
+    applyGain(natural ? 0 : 1);
+    scheduleFade();
+    emitItem(); ev('queue', queueInfo());
+  });
   on('queuePositionDidChange', () => ev('queue', queueInfo()));
-  on('queueItemsDidChange', () => ev('queue', queueInfo()));
-  on('playbackVolumeDidChange', () => ev('volume', {value: num(music.volume)}));
+  on('queueItemsDidChange', () => { ev('queue', queueInfo()); enrichQueue(); });
+  on('playbackVolumeDidChange', () => {
+    const v = num(music.volume);
+    if (fade.gain !== 1) {
+      if (Math.abs(v - fade.userVol * fade.gain) < 0.002) return;  // our own fade write
+      // MusicKit re-applied the user's volume (new player) or the volume really changed
+      if (Math.abs(v - fade.userVol) >= 0.002) fade.userVol = v;
+      applyGain(fade.gain, true);
+    } else fade.userVol = v;
+    emitVolume(fade.userVol);
+  });
   on('authorizationStatusDidChange', () => { ev('auth', {authorized: !!music.isAuthorized}); setTimeout(persistSession, 0); });
   on('mediaPlaybackError', (e) => ev('error', {message: 'playback error: ' + errMsg(e && (e.error || e)), fatal: false}));
   on('storefrontIdentifierDidChange', () => log('storefront: ' + music.storefrontId));
@@ -644,6 +833,7 @@ async function dispatch(req) {
     case 'unauthorize': await music.unauthorize(); return {};
     case 'setQueue': {
       const list = ids(req);
+      holdFade();
       const opts = {};
       switch (req.kind) {
         case 'song': opts.song = list[0]; break;
@@ -661,17 +851,38 @@ async function dispatch(req) {
       return {};
     }
     case 'play': await music.play(); return {};
-    case 'pause': await music.pause(); return {};
-    case 'toggle': if (music.isPlaying) await music.pause(); else await music.play(); return {};
-    case 'next': await music.skipToNextItem(); return {};
-    case 'previous': await music.skipToPreviousItem(); return {};
-    case 'stop': await music.stop(); return {};
-    case 'seek': await music.seekToTime(num(req.position)); return {};
-    case 'volume': music.volume = Math.min(1, Math.max(0, num(req.value))); return {};
+    case 'pause': await music.pause(); resetFade(); return {};
+    case 'toggle':
+      if (music.isPlaying) { await music.pause(); resetFade(); } else await music.play();
+      return {};
+    case 'next': holdFade(); await music.skipToNextItem(); return {};
+    case 'previous': holdFade(); await music.skipToPreviousItem(); return {};
+    case 'stop': resetFade(); await music.stop(); return {};
+    case 'seek':
+      resetFade();
+      await music.seekToTime(num(req.position));
+      scheduleFade();
+      return {};
+    case 'volume': {
+      const v = Math.min(1, Math.max(0, num(req.value)));
+      fade.userVol = v;
+      music.volume = v;  // MusicKit's player state (new players get it) + the element
+      if (fade.gain !== 1) applyGain(fade.gain, true);
+      emitVolume(v);
+      return {};
+    }
+    case 'setCrossfade': {
+      const s = clampFade(req.seconds);
+      if (s === null) throw new Error('seconds must be a number');
+      fade.secs = s;
+      if (s === 0) resetFade(); else scheduleFade();
+      return {seconds: s};
+    }
     case 'playNext': await music.playNext({songs: ids(req)}); return {};
     case 'playLater': await music.playLater({songs: ids(req)}); return {};
     case 'changeToIndex':
       if (!Number.isInteger(req.index)) throw new Error('index must be an integer');
+      holdFade();
       await music.changeToMediaAtIndex(req.index); return {};
     case 'setAutoplay': music.autoplayEnabled = !!req.on; return {};
     case 'setQuality': {
@@ -688,6 +899,7 @@ async function dispatch(req) {
     }
     case 'setShuffle': music.shuffleMode = req.on ? 1 : 0; return {};
     case 'getQueue': {
+      try { await withTimeout(enrichQueue(), 5000, 'catalog lookup'); } catch (e) { log(errMsg(e)); }
       const q = music.queue;
       return {position: queueInfo().position, items: q && q.items ? q.items.map(mapItem) : []};
     }
@@ -762,9 +974,11 @@ async function start() {
     ev('error', {message: 'developer token check failed: ' + m, fatal: false});
   }
   wire();
+  fade.secs = clampFade(CFG.crossfade) === null ? 6 : clampFade(CFG.crossfade);
+  fade.userVol = num(music.volume);
   ev('ready', {authorized: !!music.isAuthorized, storefront: String(music.storefrontId || CFG.storefront || ''),
-               version: String(MusicKit.version || ''), quality: qualityName(music.bitrate)});
-  ev('volume', {value: num(music.volume)});
+               version: String(MusicKit.version || ''), quality: qualityName(music.bitrate), crossfade: fade.secs});
+  emitVolume(fade.userVol);
   post({internal: 'ready'});
 }
 
@@ -807,14 +1021,17 @@ def save_session(items):
     os.replace(tmp, path)
 
 
-def build_page_html(token, storefront, qwebchannel_js, restore=None, quality="high"):
+def build_page_html(token, storefront, qwebchannel_js, restore=None, quality="high",
+                    crossfade=CROSSFADE_DEFAULT):
     cfg = {
         "restore": restore or {},
         "bitrate": QUALITY_BITRATE.get(quality, QUALITY_BITRATE["high"]),
+        "crossfade": crossfade,
         "token": token,
         "storefront": storefront,
         "build": ENGINE_VERSION,
-        "musickitUrl": MUSICKIT_URL,
+        # AMLITE_MUSICKIT_URL: test hook (test_engine.py loads a stub MusicKit from a data: URL)
+        "musickitUrl": os.environ.get("AMLITE_MUSICKIT_URL") or MUSICKIT_URL,
     }
     cfg_js = json.dumps(cfg).replace("</", "<\\/")
     return (
@@ -1265,7 +1482,7 @@ def run_real(cfg, token, probe=False, source="config"):
         QTimer.singleShot(60000, lambda: (send({"error": "probe timed out"}), do_quit()))
     else:
         page.setHtml(build_page_html(token, storefront, qwc_js, load_session(),
-                                    playback_quality(cfg)), QUrl(origin))
+                                    playback_quality(cfg), playback_crossfade(cfg)), QUrl(origin))
     rc = app.exec()
 
     # orderly teardown: pages before profile
@@ -1314,6 +1531,26 @@ _ARTISTS = [
     ("1600000005", "Mara Okonkwo", ["Singer/Songwriter", "Folk"]),
     ("1600000006", "Static Garden", ["Alternative", "Shoegaze"]),
     ("1600000007", "DJ Ember", ["Dance", "Electronic"]),
+]
+# Mock genre tree, Apple-style ids (34 = "Music", the root).
+_GENRES = [  # (id, name, parentId)
+    ("34", "Music", None), ("14", "Pop", "34"), ("20", "Alternative", "34"), ("15", "R&B/Soul", "34"),
+    ("7", "Electronic", "34"), ("17", "Dance", "34"), ("10", "Singer/Songwriter", "34"),
+    ("1289", "Folk", "34"), ("1004", "Indie Rock", "20"), ("1238", "Shoegaze", "20"),
+    ("1239", "Synthwave", "7"),
+]
+# Extra Apple-curated catalog playlists: (name, playlistType, genres to draw tracks from, short text)
+_EDITORIAL = [
+    ("Pop Mock Party", "editorial", ["Pop", "Dance"], "The biggest mock pop bangers, all night long."),
+    ("Alt Mock Daily", "editorial", ["Alternative"], "Today's essential alternative, updated daily."),
+    ("R&B Mock Now", "editorial", ["R&B/Soul"], "The newest R&B and soul, front and center."),
+    ("Synthwave Nights", "editorial", ["Synthwave", "Electronic"], "Neon-soaked synths for late drives."),
+    ("Coffeehouse Acoustic", "editorial", ["Singer/Songwriter", "Folk"], "Warm, unplugged songs to sip to."),
+    ("Shoegaze Dreams", "editorial", ["Shoegaze", "Alternative"], "Walls of guitar, hazy vocals."),
+    ("Dance XL Mock", "editorial", ["Dance", "Electronic"], "Peak-time club energy."),
+    ("Pure Focus", "editorial", None, "Stay in the zone with steady, unobtrusive tracks."),
+    ("Top 25: Mockville", "chart", None, "The 25 most-played songs in Mockville right now."),
+    ("Top 100: Global Mock", "chart", None, "The 100 most-played songs around the mock world."),
 ]
 _COLORS = ["1e3a8a", "7c2d12", "065f46", "581c87", "831843", "334155", "854d0e", "0f766e",
            "9f1239", "3730a3", "166534", "92400e", "4c1d95", "155e75"]
@@ -1371,14 +1608,35 @@ class MockLibrary:
                                            "tracks": rnd.sample(all_ids, rnd.randrange(8, 16)),
                                            "color": _COLORS[(i + 5) % len(_COLORS)]}
         self.catalog_playlists = {}
-        for i, name in enumerate(["Today's Mock Hits", "Indie Essentials", "Chill Electronic",
-                                  "Made For You: Discovery Mix"]):
+        for i, (name, ptype, short) in enumerate([
+                ("Today's Mock Hits", "editorial", "The hottest mock songs of the moment."),
+                ("Indie Essentials", "editorial", "The indie songs everyone should know."),
+                ("Chill Electronic", "editorial", "Downtempo beats and mellow synths."),
+                ("Made For You: Discovery Mix", "personal-mix", "New music picked just for you, updated every Friday.")]):
             pid = "pl.mock%010d" % (i + 1)
             self.catalog_playlists[pid] = {"id": pid, "name": name, "curator": "Apple Music",
+                                           "type": ptype, "short": short,
                                            "tracks": rnd.sample(all_ids, 20),
                                            "color": _COLORS[(i + 9) % len(_COLORS)]}
         self.stations = {"ra.mock-1": "Mock Radio", "ra.mock-2": "Synth Station"}
         self.recent = rnd.sample(all_ids, 15)
+        # Everything below uses its own RNG so the data above stays as it always was.
+        rnd2 = random.Random(5678)
+        self.genres = {gid: {"id": gid, "name": n, "parentId": par} for gid, n, par in _GENRES}
+        by_pop = sorted(all_ids, key=lambda x: -self.popularity[x])
+        for j, (name, ptype, gnames, short) in enumerate(_EDITORIAL):
+            pid = "pl.mock%010d" % (len(self.catalog_playlists) + 1)
+            if ptype == "chart":
+                tracks = by_pop[:25 if "25" in name else 100]
+                ptype = "editorial"
+            else:
+                pool = [x for x in all_ids if not gnames or set(gnames) & set(self.songs[x]["genres"])]
+                tracks = rnd2.sample(pool, min(len(pool), rnd2.randrange(15, 26)))
+            self.catalog_playlists[pid] = {"id": pid, "name": name, "curator": "Apple Music",
+                                           "type": ptype, "short": short, "tracks": tracks,
+                                           "chart": name.startswith("Top "),
+                                           "color": _COLORS[(j + 3) % len(_COLORS)]}
+        self.playlist_popularity = {p: rnd2.random() for p in self.catalog_playlists}
 
     # ---- resource builders ----
     def art(self, color, label, w=3000):
@@ -1481,17 +1739,42 @@ class MockLibrary:
 
     def playlist_res(self, pid, tracks=False):
         p = self.catalog_playlists[pid]
+        slug = re.sub(r"\W+", "-", p["name"].lower()).strip("-")
+        standard = "%s Mock playlist curated by the Apple Music editors, %d songs." % (p["short"], len(p["tracks"]))
         r = {"id": pid, "type": "playlists", "href": "/v1/catalog/%s/playlists/%s" % (self.sf, pid),
-             "attributes": {"name": p["name"], "curatorName": p["curator"], "playlistType": "editorial",
+             "attributes": {"name": p["name"], "curatorName": p["curator"], "playlistType": p["type"],
+                            "isChart": bool(p.get("chart")), "hasCollaboration": False,
                             "artwork": self.art(p["color"], p["name"], 1080),
-                            "description": {"standard": "A mock playlist.", "short": "Mock."},
+                            "description": {"standard": standard, "short": p["short"]},
+                            "editorialNotes": {"name": p["name"], "short": p["short"], "standard": standard},
                             "lastModifiedDate": "2026-12-01T08:00:00Z",
-                            "url": "https://music.apple.com/%s/playlist/%s" % (self.sf, pid),
-                            "playParams": {"id": pid, "kind": "playlist"}}}
+                            "url": "https://music.apple.com/%s/playlist/%s/%s" % (self.sf, slug, pid),
+                            "playParams": {"id": pid, "kind": "playlist", "versionHash": "mock%x" % len(p["tracks"])}}}
         if tracks:
-            r["relationships"] = {"tracks": {"href": "/v1/catalog/%s/playlists/%s/tracks" % (self.sf, pid),
-                                             "data": [self.song_res(s) for s in p["tracks"]]}}
+            r["relationships"] = {
+                "tracks": {"href": "/v1/catalog/%s/playlists/%s/tracks" % (self.sf, pid),
+                           "data": [self.song_res(s) for s in p["tracks"]]},
+                "curator": {"href": "/v1/catalog/%s/playlists/%s/curator" % (self.sf, pid),
+                            "data": [{"id": "976439548", "type": "apple-curators",
+                                      "href": "/v1/catalog/%s/apple-curators/976439548" % self.sf}]},
+            }
         return r
+
+    def genre_res(self, gid):
+        g = self.genres[gid]
+        a = {"name": g["name"], "chartLabel": re.sub(r"\W+", "-", g["name"].lower())}
+        if g["parentId"]:
+            a["parentId"] = g["parentId"]
+            a["parentName"] = self.genres[g["parentId"]]["name"]
+        return {"id": gid, "type": "genres", "href": "/v1/catalog/%s/genres/%s" % (self.sf, gid), "attributes": a}
+
+    def genre_names(self, gid):
+        """Names of a genre and its sub-genres; None = all (no genre / the "Music" root)."""
+        if not gid or gid == "34":
+            return None
+        if gid not in self.genres:
+            raise ApiError("400 Bad Request: unknown genre %s" % gid)
+        return {g["name"] for g in self.genres.values() if g["id"] == gid or g["parentId"] == gid}
 
     def lib_playlist_res(self, pid):
         p = self.library_playlists[pid]
@@ -1574,11 +1857,66 @@ def _page(items, params, href, default_limit=25, max_limit=100):
     return out
 
 
+_CHART_NAMES = {"songs": "Top Songs", "albums": "Top Albums", "playlists": "Top Playlists"}
+
+
+def _mock_charts(lib, params):
+    """GET /v1/catalog/{sf}/charts: {"results": {type: [chart objects]}} like Apple's."""
+    types = params.get("types")
+    if isinstance(types, list):
+        types = ",".join(types)
+    types = [t.strip() for t in str(types or "").split(",") if t.strip()]
+    if not types:
+        raise ApiError("400 Bad Request: missing types")
+    chart = str(params.get("chart") or "most-played")
+    if chart != "most-played":
+        raise ApiError("400 Bad Request: unknown chart %s" % chart)
+    genre = str(params.get("genre") or "")
+    names = lib.genre_names(genre)
+    limit = _int(params, "limit", 20, 1, 200)
+    offset = _int(params, "offset", 0)
+
+    def ok(genres):
+        return names is None or bool(names & set(genres))
+
+    pools = {
+        "songs": lambda: [lib.song_res(x) for x in sorted(
+            (x for x in lib.songs if ok(lib.songs[x]["genres"])), key=lambda x: -lib.popularity[x])],
+        "albums": lambda: [lib.album_res(a) for a in sorted(
+            (a for a in lib.albums if ok(lib.albums[a]["genres"])),
+            key=lambda a: -sum(lib.popularity[x] for x in lib.album_tracks[a]) / len(lib.album_tracks[a]))],
+        "playlists": lambda: [lib.playlist_res(p) for p in sorted(
+            (p for p, v in lib.catalog_playlists.items() if v["type"] == "editorial"
+             and ok({g for x in v["tracks"] for g in lib.songs[x]["genres"]})),
+            key=lambda p: (not lib.catalog_playlists[p].get("chart"), -lib.playlist_popularity[p]))],
+    }
+    results, order = {}, []
+    for t in types:
+        if t not in pools or t in results:
+            continue
+        items = pools[t]()
+        q = "chart=%s%s&limit=%d&types=%s" % (chart, "&genre=" + genre if genre else "", limit, t)
+        href = "/v1/catalog/%s/charts?%s" % (lib.sf, q)
+        c = {"chart": chart, "name": _CHART_NAMES[t], "orderId": "%s:%s" % (chart, t),
+             "href": href + ("&offset=%d" % offset if offset else ""), "data": items[offset:offset + limit]}
+        if offset + limit < len(items):
+            c["next"] = "%s&offset=%d" % (href, offset + limit)
+        results[t] = [c]
+        order.append(t)
+    return {"results": results, "meta": {"results": {"order": order}}}
+
+
 def mock_api(lib, path, params, authorized):
     params = params or {}
     if not isinstance(params, dict):
         raise ApiError("400 Bad Request: params must be an object")
-    path = path.split("?", 1)[0].rstrip("/")
+    if "?" in path:
+        # `next` hrefs carry their query (offset=...); explicit params win
+        from urllib.parse import parse_qsl
+
+        path, qs = path.split("?", 1)
+        params = dict(dict(parse_qsl(qs)), **params)
+    path = path.rstrip("/")
     sf = lib.sf
     if path.startswith("/v1/me/") and not authorized:
         raise ApiError("401 Unauthorized: user is not signed in (call authorize)")
@@ -1621,6 +1959,22 @@ def mock_api(lib, path, params, authorized):
                     results[t] = entry
                     order.append(t)
             return {"results": results, "meta": {"results": {"order": order, "rawOrder": order}}}
+        if rest == "charts":
+            return _mock_charts(lib, params)
+        if rest == "genres":
+            want = [x for x in str(params.get("ids", "")).split(",") if x]
+            gids = [g for g in want if g in lib.genres] if want else list(lib.genres)
+            return {"data": [lib.genre_res(g) for g in gids]}
+        mm = re.fullmatch(r"genres/([^/]+)", rest)
+        if mm:
+            if mm.group(1) not in lib.genres:
+                raise ApiError("404 Not Found: genre %s" % mm.group(1))
+            return {"data": [lib.genre_res(mm.group(1))]}
+        if rest == "playlists":
+            want = [x for x in str(params.get("ids", "")).split(",") if x]
+            if not want:
+                raise ApiError("400 Bad Request: missing ids")
+            return {"data": [lib.playlist_res(p) for p in want if p in lib.catalog_playlists]}
         mm = re.fullmatch(r"albums/([^/]+)", rest)
         if mm:
             if mm.group(1) not in lib.albums:
@@ -1725,7 +2079,7 @@ def mock_api(lib, path, params, authorized):
     if path == "/v1/me/recommendations":
         groups = [
             ("6-mockMadeForYou", "Made for You", ["playlists"],
-             [lib.playlist_res(p) for p in lib.catalog_playlists]),
+             [lib.playlist_res(p) for p in list(lib.catalog_playlists)[:4]]),
             ("6-mockRecentlyPlayed", "Recently Played", ["albums"],
              [lib.album_res(a) for a in list(lib.albums)[:5]]),
             ("6-mockNewReleases", "New Releases for You", ["albums"],
@@ -1761,6 +2115,11 @@ class MockPlayer:
         self.autoplay = False
         self.quality = "high"
         self.last_time_emit = 0.0
+        # crossfade (same rules as the page JS): gain multiplies self.volume, never reported
+        self.crossfade = CROSSFADE_DEFAULT
+        self.fade_gain = 1.0
+        self.out_span = None   # fade-out running: seconds remaining when it started
+        self.fade_in = False   # fade-in running (only after a natural advance)
 
     # ---- helpers ----
     def dur(self):
@@ -1789,7 +2148,39 @@ class MockPlayer:
     def emit_queue(self):
         event("queue", position=self.pos, length=len(self.queue))
 
+    # ---- crossfade ----
+    def effective_volume(self):
+        """What the audio output would get: the user's volume times the fade gain."""
+        return self.volume * self.fade_gain
+
+    def reset_fade(self):
+        self.out_span = None
+        self.fade_in = False
+        self.fade_gain = 1.0
+
+    def update_fade(self):
+        curve = lambda x: math.sin(min(1.0, max(0.0, x)) * math.pi / 2)  # equal-power
+        d, t = self.dur(), self.t
+        rem = d - t
+        gin = 1.0
+        if self.fade_in:
+            span = min(self.crossfade, FADE_IN_MAX)
+            x = t / span if span > 0 else 1.0
+            if x >= 1:
+                self.fade_in = False
+            else:
+                gin = curve(x)
+        if self.out_span is not None and (self.crossfade <= 0 or self.repeat == 1 or rem > self.out_span + 0.5):
+            self.out_span = None
+        win = min(self.crossfade, d / 3)
+        if (self.out_span is None and self.state == "playing" and self.crossfade > 0 and self.repeat != 1
+                and d > 0 and t > 0 and rem <= win):
+            self.out_span = max(0.05, rem)
+        gout = curve(max(0.0, rem) / self.out_span) if self.out_span is not None else 1.0
+        self.fade_gain = gin * gout
+
     def go(self, idx, play=True):
+        self.reset_fade()
         self.pos = idx
         self.t = 0.0
         event("item", item=self.item(self.queue[idx]))
@@ -1810,6 +2201,7 @@ class MockPlayer:
         return self.rnd.sample(pool, min(n, len(pool)))
 
     def finish(self):
+        self.reset_fade()
         self.t = self.dur()
         self.emit_time()
         self.set_state("ended")
@@ -1817,10 +2209,18 @@ class MockPlayer:
         event("item", item=None)
 
     def advance(self, auto):
+        natural = auto and self.out_span is not None
         if auto and self.repeat == 1:
+            self.reset_fade()
             self.t = 0.0
             self.emit_time()
             return
+        self._advance(auto)
+        if natural and self.state == "playing":  # moved on to an item (not completed)
+            self.fade_in = True
+            self.update_fade()
+
+    def _advance(self, auto):
         if self.pos + 1 < len(self.queue):
             self.go(self.pos + 1)
         elif self.repeat == 2 and self.queue:
@@ -1839,7 +2239,9 @@ class MockPlayer:
         self.t += dt * self.speed
         if self.t >= self.dur():
             self.advance(True)
-        elif time.monotonic() - self.last_time_emit >= 0.24:
+            return
+        self.update_fade()
+        if time.monotonic() - self.last_time_emit >= 0.24:
             self.emit_time()
 
     # ---- commands ----
@@ -1932,6 +2334,7 @@ class MockPlayer:
         return {}
 
     def cmd_pause(self, req):
+        self.reset_fade()
         if self.state in ("playing", "loading", "waiting", "seeking"):
             self.set_state("paused")
             self.emit_time()
@@ -1954,6 +2357,7 @@ class MockPlayer:
         return {}
 
     def cmd_stop(self, req):
+        self.reset_fade()
         if self.pos >= 0:
             self.t = 0.0
             self.set_state("stopped")
@@ -1968,9 +2372,11 @@ class MockPlayer:
         if self.pos < 0:
             return {}
         prev = self.state
+        self.reset_fade()
         self.set_state("seeking")
         self.t = max(0.0, min(p, self.dur()))
         self.set_state(prev if prev != "seeking" else "playing")
+        self.update_fade()
         self.emit_time()
         return {}
 
@@ -2026,6 +2432,14 @@ class MockPlayer:
         self.quality = q
         return {"quality": q}
 
+    def cmd_setCrossfade(self, req):
+        v = clamp_crossfade(req.get("seconds"))
+        if v is None:
+            raise ApiError("seconds must be a number")
+        self.crossfade = v
+        self.update_fade()
+        return {"seconds": v}
+
     def cmd_setRepeat(self, req):
         m = req.get("mode")
         if m not in (0, 1, 2) or isinstance(m, bool):
@@ -2079,10 +2493,11 @@ def run_mock_needs_token():
             respond_err(req["id"], "signed out (no developer token)")
 
 
-def run_mock(speed, authorized, quality="high"):
+def run_mock(speed, authorized, quality="high", crossfade=CROSSFADE_DEFAULT):
     lib = MockLibrary("us")
     player = MockPlayer(lib, speed=speed, authorized=authorized)
     player.quality = quality
+    player.crossfade = crossfade
     q = queue.Queue()
     start_stdin_thread(q.put, lambda: q.put(None))
     stop = threading.Event()
@@ -2094,7 +2509,7 @@ def run_mock(speed, authorized, quality="high"):
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     event("ready", authorized=authorized, storefront=lib.sf, version="mock-" + ENGINE_VERSION,
-          quality=player.quality)
+          quality=player.quality, crossfade=player.crossfade)
     event("volume", value=player.volume)
     last = time.monotonic()
     while not stop.is_set():
@@ -2145,7 +2560,8 @@ def main(argv=None):
         if args.no_token:
             return run_mock_needs_token()
         mcfg, _ = load_config(args.config)
-        return run_mock(max(0.01, args.speed), not args.unauthorized, playback_quality(mcfg))
+        return run_mock(max(0.01, args.speed), not args.unauthorized, playback_quality(mcfg),
+                        playback_crossfade(mcfg))
     cfg, err = load_config(args.config)
     if err:
         return run_failed(err)

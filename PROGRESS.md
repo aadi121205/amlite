@@ -143,6 +143,18 @@
   - 63 Rust tests; engine 12/12 (one network-dependent real test is occasionally flaky); clippy 0 warnings
   - Screenshot tour 10/10, sign-in tour OK, click tour 55/55
 
+### Done (0.2.0-beta.1: layout, browse, crossfade)
+- [x] Queue and lyrics are separate right-side panels (`Adw.OverlaySplitView`), toggled from the play bar; they overlay when the window is narrow
+- [x] Play bar is a floating rounded island with smaller text; clicking the art/title opens the playing song's album (library or catalog)
+- [x] Explore page: Apple Music charts (top songs/albums/playlists), overall or per genre
+- [x] Apple Music Playlists page: Apple's editorial playlists, top and per genre
+- [x] Library playlists listed in the sidebar ("Your Playlists"); Settings moved to the menu (Ctrl+,)
+- [x] Crossfade: `[playback] crossfade` (0–12 s, default 6), engine command `setCrossfade`
+  - Fade-out at the end of a song, fade-in after an automatic advance; applied to the media element so the user's volume is never changed
+  - Not yet heard on real DRM audio
+- [x] Engine: library songs get catalog album/artist ids (one `songs?ids=` lookup per queue change)
+- [x] Tests: Rust all pass, engine 14/14 (+ real QtWebEngine stub test), clippy 0 warnings, click tour 55/55
+
 ### Memory
 - **Total: about 230 MB** (UI 32 MB + engine 199 MB), with MusicKit loaded on a real token
 - For comparison, Cider on the same machine: about 511 MB (233 MB resident + 278 MB swapped)
