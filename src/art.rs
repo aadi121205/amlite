@@ -90,6 +90,19 @@ fn load_into(w: &gtk::Widget, url: &str, set: fn(&gtk::Widget, Option<&gdk::Text
     });
 }
 
+/// The texture for `url` (memory cache, disk cache or network), or None.
+pub async fn texture(url: &str) -> Option<gdk::Texture> {
+    if url.is_empty() {
+        return None;
+    }
+    if let Some(t) = CACHE.with(|c| c.borrow().get(url).cloned()) {
+        return Some(t);
+    }
+    let u = url.to_string();
+    let bytes = gio::spawn_blocking(move || fetch(&u)).await.ok().flatten()?;
+    gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok()
+}
+
 /// Fill an artwork template (`{w}x{h}`) at a square size.
 pub fn sized(template: &str, size: u32) -> String {
     template

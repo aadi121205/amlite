@@ -72,19 +72,25 @@ username = ""
 
 Rust → engine (stdin). Every request has an integer `id`; engine always answers with
 exactly one response line `{"id":N,"ok":true,"data":...}` or `{"id":N,"ok":false,"error":"msg"}`.
+Apple API errors carry the HTTP status in the message (`… 404 …`; mock: `"404 Not Found: …"`),
+e.g. `GET /v1/me/ratings/songs/{id}` of an unrated song.
 
 | cmd | fields | data in response |
 |---|---|---|
-| `api` | `path` (may contain `{{storefrontId}}`), `params` (object, optional) | raw JSON body from Apple API |
+| `api` | `path` (may contain `{{storefrontId}}`), `params` (object, optional), `method` (`GET` default \| `POST` \| `PUT` \| `DELETE`, case-insensitive), `body` (JSON object, optional; `null` = none) | parsed JSON body from Apple API; `{}` for an empty body (202/204) |
 | `authorize` | – | `{"authorized":bool}` (shows Apple's sign-in window if needed) |
 | `fetchToken` | – (signed-out mode only) | `{"restart":true}` after caching the web-player token; the app restarts the engine |
 | `unauthorize` | – | `{}` |
-| `setQueue` | `kind`: `song`\|`songs`\|`album`\|`playlist`\|`station`, `ids`: [string], `startIndex` (int, opt), `shuffle` (bool, opt) | `{}` starts playing |
+| `setQueue` | `kind`: `song`\|`songs`\|`album`\|`playlist`\|`station`, `ids`: [string], `startIndex` (int, opt), `shuffle` (bool, opt), `startTime` (seconds ≥ 0, opt: the first item starts there), `paused` (bool, opt: prepare the queue without playing — session resume) | `{}` starts playing (unless `paused`) |
+| `startStation` | `kind`: `song`\|`artist`\|`album`\|`playlist`, `ids`: [string] (first id is the seed; `itemId` string also accepted). **Not `id`**: that is the request id | `{}` plays a station seeded from the item |
 | `play` / `pause` / `toggle` / `next` / `previous` / `stop` | – | `{}` |
 | `seek` | `position` (seconds, float) | `{}` |
 | `volume` | `value` 0.0–1.0 | `{}` |
 | `playNext` / `playLater` | `ids`: [song ids] | `{}` |
 | `changeToIndex` | `index` (int, queue index) | `{}` |
+| `removeFromQueue` | `index` (int, `getQueue` position) — not the current item | `{}`, then a `queue` event |
+| `moveInQueue` | `from`, `to` (ints, `getQueue` positions; `to` = the item's index after the move) — both must be *after* the current item | `{}`, then a `queue` event |
+| `clearQueue` | – removes every item after the current one | `{}`, then a `queue` event |
 | `setAutoplay` | `on` (bool) — MusicKit's own autoplay ("apple" mode) | `{}` |
 | `setQuality` | `quality`: `high` (256 kbps) \| `standard` (64 kbps) — sets `music.bitrate`; applies from the next item | `{"quality":...}` |
 | `setCrossfade` | `seconds` (number; clamped to 0–12, 0 = off; non-numbers → `ok:false`) | `{"seconds":<applied>}` |
@@ -202,9 +208,52 @@ Clarifications of the protocol above (additive, no semantic changes):
   the current gain so a fade-in starts silent even though MusicKit re-applies the user's volume to the
   player when an item starts. Fade ticks: 20 Hz in/near a fade, 4 Hz otherwise, only while playing.
   The mock implements the same rules (`MockPlayer.effective_volume()`), driven by mock time.
+- **`api` writes**: `music.api.music(path, params, {fetchOptions: {method, body: JSON.stringify(body),
+  headers: {"Content-Type": "application/json"}}})` (MusicKit's `APISession.request`; its fetch options are
+  merged over the session's auth headers, query `params` are appended for every method). The response's
+  `data` is the parsed JSON, `undefined` for an empty body → the engine answers `{}`. MusicKit's
+  `MKError.responseError` keeps the `Response` in `e.data`; the engine adds `HTTP <status>` to the message.
+- **Queue editing** (`removeFromQueue`/`moveInQueue`/`clearQueue`): MusicKit JS v3 has no public API. The
+  engine uses the v3 `Queue` object (`music.queue`): `spliceQueueItems(start, deleteCount, queueItems)`
+  splices `_queueItems` (`QueueItem {item, isAutoplay}`) and `_itemIDs` together and publishes
+  `queueModified` (the `Shuffler` updates its unshuffled order) and `queueItemsDidChange` (the serial
+  controller re-prepares `queue.nextPlayableItem`; skip and the natural end of a track use
+  `queue.nextPlayableItemIndex`, so playback follows the new order). `splice()` (MediaItems) is the fallback.
+  Neither moves `queue.position`, so removing an already-played item also decrements `_position`. Only items
+  after the current one can be moved (a removed item that MusicKit had pre-buffered for a seamless
+  transition is dropped when it moves on: `getManifestForItem` sees the mismatch and loads the right item).
+  With MusicKit's autoplay on, `clearQueue` may be followed by autoplay tracks being appended again.
+  Verified against Apple's live musickit.js (3.2646.0, `test_real_musickit_internals`, dummy token, no
+  playback): splice/move/clear results, `_itemIDs` kept in sync, `nextPlayableItem` follows the edit,
+  `queueItemsDidChange` published. Not verified with real playback (needs an account).
+- **Stations** (`startStation`): `song` → `music.setStationQueue({song})` (MusicKit POSTs
+  `/v1/me/stations/continuous` seeded with the song, then `setQueue({item: station})`); `artist` → the
+  catalog artist's `relationships.station` (`GET artists/{id}?include=station`) via `setQueue({station})`,
+  falling back to `setStationQueue({artist})` (which MusicKit posts as a *song* seed); `album`/`playlist` →
+  up to 10 of its songs (library or catalog `…/tracks`) seed `music.services.itemLoader.createAutoplayStation`
+  (the same call MusicKit's autoplay uses; `setStationQueue` rejects albums/playlists), then
+  `setQueue({item: station})`. Verified only against the stub; real responses need a signed-in account.
+- **`setQueue` `startTime` / `paused`**: MusicKit's own `setQueue({startTime})` stores the start time for
+  `queue.nextPlayableItem`, which is the item *after* `startWith` once `startWith` is given, so the engine
+  never passes it: it calls `setQueue({…, startPlaying: false})` and puts `{startTime}` into
+  `music._mediaItemPlayback.playOptions` (a `Map` id → options that `changeToMediaAtIndex` and the player
+  read when the item starts; fallback: `seekToTime` once it plays). `paused: true` also sets
+  `startWith: 0` when no `startIndex` is given and does not call `play()`; MusicKit then has no
+  `nowPlayingItem`, so the engine itself emits `item` (the item `play` will start), `queue`,
+  `state: "paused"` and `time {position: startTime}`. `play`/`toggle` start it at `startTime`; `seek`
+  before that only moves the start time (and emits `time`); skipping away drops the stored start time.
+- **Sound Check / EQ**: MusicKit JS v3 has no loudness normalisation, Sound Check or EQ (no gain/loudness
+  fields, no Web Audio use) and the API exposes no per-track loudness, so Sound Check isn't possible.
+  An EQ via Web Audio (`createMediaElementSource` on MusicKit's `<audio>` → `BiquadFilterNode`s) looks
+  possible: in QtWebEngine 6.10, MSE audio encrypted with ClearKey (`cenc`) is audible through a
+  `MediaElementAudioSourceNode` and `element.volume` still applies (crossfade unaffected). Widevine audio is
+  decrypt-only on desktop and decoded by Chromium like ClearKey, but this is not verified with real Apple
+  Music playback; not implemented (rerouting is permanent per element, so if it were silenced all playback
+  would be).
 - **Non-fatal startup error** if no Widevine CDM is found (playback will fail, API still works).
 - Env: `AMLITE_MUSICKIT_URL` (test hook: load MusicKit from this URL instead of Apple's CDN; the tests
-  use a `data:` URL with a stub MusicKit to run the crossfade JS in QtWebEngine), `AMLITE_DEBUG=1` (page console → stderr), `AMLITE_ENGINE_GPU=1` (don't pass `--disable-gpu` and don't set the lean Qt env below).
+  use a `data:` URL with a stub MusicKit to run the crossfade, queue-editing, station and resume JS in
+  QtWebEngine), `AMLITE_DEBUG=1` (page console → stderr), `AMLITE_ENGINE_GPU=1` (don't pass `--disable-gpu` and don't set the lean Qt env below).
   Paths honour `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME` (HTTP cache → `~/.cache/amlite/engine-cache`, 32 MiB).
 - `python3 -I engine/engine.py --probe-media` runs the real engine setup (same flags, env, profile,
   origin) on a probe page and prints one JSON line: `mseAac`, `mediaKeys`, `widevine` (CDM produced a
@@ -227,9 +276,12 @@ Clarifications of the protocol above (additive, no semantic changes):
     single-process QtWebEngine is already ~180 MB, so <120 MB isn't reachable with QtWebEngine.
 - stdout is a private dup of fd 1; fd 1 itself is redirected to stderr so native libraries can't corrupt the stream.
 
-Mock mode: deterministic fake catalog (7 artists, 14 albums, ~110 songs; catalog ids `16…` artists,
-`17…` albums, `18…` songs; library songs `i.<catalogId>`, library albums `l.<albumId>`, library
-playlists `p.Mock0001…`, catalog playlists `pl.mock0000000001…0014`, stations `ra.mock-1`, `ra.mock-2`, `ra.<songId>`).
+Mock mode: deterministic fake catalog (7 artists, 14 albums + 10 singles (`1790…`, one new song
+`1890…` each, 2026 release dates), ~120 songs; catalog ids `16…` artists, `17…` albums, `18…` songs;
+library songs `i.<catalogId>`, library albums `l.<albumId>`, library playlists `p.Mock0001…`, catalog
+playlists `pl.mock0000000001…0018` (0004 and 0015–0018 are `personal-mix`), stations `ra.mock-1`,
+`ra.mock-2`, live `ra.mock-live-1…3`, personal `ra.u-mock-personal`, genre stations `ra.mock-g<n>-<k>`,
+artist stations `ra.<artistId>`, song stations `ra.<songId>`; all playable with `setQueue` kind `station`).
 Artwork templates point at placehold.co (needs network to render). Implements the API paths the UI
 uses (search, library songs/albums/playlists(+tracks), catalog albums (with tracks)/songs/artists/
 playlists, lyrics TTML, recent played, heavy rotation, similar artists, top songs, recommendations,
@@ -252,6 +304,39 @@ Browse endpoints, shaped like Apple's:
   `/playlists?ids=…`.
 - Mock queue items always use catalog song ids (library `i.…` ids are resolved), so their `albumId`
   is a catalog album id that `GET /v1/catalog/{sf}/albums/{id}` serves.
+- Artists: `GET /v1/catalog/{sf}/artists/{id}` (attributes `name`, `genreNames`, `artwork`,
+  `editorialNotes.short`, `url`) with `views=top-songs,full-albums,singles,similar-artists,latest-release`
+  → `data[0].views.<name> = {href, attributes:{title}, data, next?}` (`limit[views]` pages them; unknown
+  view → 400), `include=albums` (full album resources), `include=station` (`relationships.station`,
+  `ra.<artistId>`), `include=genres`; `GET …/artists/{id}/view/<name>` (same object, `limit`/`offset`);
+  `GET …/artists?ids=`.
+- Search: `with=topResults` adds `results.top.data` (mixed artists/songs/albums/playlists/stations, `top`
+  first in `meta.results.order`). `GET /v1/catalog/{sf}/search/suggestions` (`term`, `kinds` =
+  `terms`,`topResults`, `types`, `limit`) → `{"results":{"suggestions":[{"kind":"terms","searchTerm",
+  "displayTerm"},{"kind":"topResults","content":{resource}}]}}`.
+- Radio: `GET /v1/catalog/{sf}/stations` with `filter[featured]=apple-music-live-radio` (3 stations,
+  `isLive: true`), `filter[identity]=personal` (the user's station; 401 signed out) or `ids=`;
+  `/stations/{id}`; `/station-genres` (`station-genres` resources) and `/station-genres/{id}/stations`.
+  Station attributes: `name`, `isLive`, `artwork`, `editorialNotes{name,short,tagline}`, `playParams`
+  (`kind: radioStation`), `url`.
+- Library writes (signed in): `POST /v1/me/library?ids[songs]=…&ids[albums]=…&ids[playlists]=…` → `{}`
+  (Apple: 202); songs and the albums' tracks join `library/songs`, their albums `library/albums`, catalog
+  playlists become library playlists (`hasCatalog: true`, `playParams.globalId`, not editable); added
+  albums/playlists lead `library/recently-added`. `POST /v1/me/library/playlists` with body
+  `{"attributes":{"name","description"},"relationships":{"tracks":{"data":[{"id","type"}]}}}` → `{"data":
+  [library-playlist]}` (201). `POST /v1/me/library/playlists/{id}/tracks` body `{"data":[{"id","type":
+  "songs"|"library-songs"}]}` → `{}` (204). Bad bodies → 400, unknown ids → 404.
+- Ratings: `GET|PUT|DELETE /v1/me/ratings/{songs|albums|playlists|library-songs|library-albums|library-playlists}/{id}`;
+  PUT body `{"type":"rating","attributes":{"value":1|-1}}` → `{"data":[{"id","type":"ratings","attributes":
+  {"value"}}]}`; GET of an unrated item → `404`; DELETE → `{}`. `GET /v1/me/ratings/{type}?ids=…` lists.
+- Any other method/path combination → `405`/`404`; writes outside `/v1/me/` → 405.
+- `GET /v1/me/recent/played` (and `/recent/radio-stations`): recently played albums / playlists /
+  stations, newest first; starting an album/playlist/station (`setQueue`, `startStation`) moves it to the front.
+- `GET /v1/me/recommendations`: "Made for You" (the personal mixes) first, then "Recently Played",
+  "New Releases for You", "Because You Listened to …", "Stations for You", "Top Picks for You".
+- Commands: `startStation` queues 10 songs (song/artist stations start with the seed / one of the artist's
+  songs; album/playlist stations draw from the same genres); `removeFromQueue`/`moveInQueue`/`clearQueue`
+  follow the real engine's rules (unshuffle keeps edits); `setQueue` `startTime`/`paused` as above.
 Time advances in real time × `--speed`; repeat/shuffle/autoplay/playNext/playLater behave like MusicKit.
 
 ## Sign-in & developer token sources (2026-12-10)

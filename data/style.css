@@ -55,3 +55,10 @@ scale > trough > highlight { background-color: var(--accent-bg-color); }
 .player-bar button.flat:checked { background-color: alpha(var(--accent-bg-color), 0.22); }
 /* the FlowBox child wrapper has no hover/selection look of its own: the card button does */
 flowboxchild.card-child, flowboxchild.card-child:hover, flowboxchild.card-child:selected { background: none; padding: 0; }
+/* artist page, menus */
+.artist-photo { border-radius: 9999px; background-color: alpha(currentColor, 0.08); }
+.menu-item { padding: 6px 12px; font-weight: normal; }
+.love-button:checked { color: #e5484d; background-color: alpha(#e5484d, 0.15); }
+/* queue drag & drop */
+.compact-list > row.dragging { opacity: 0.4; }
+.compact-list > row.drop-target { box-shadow: inset 0 2px var(--accent-bg-color); }

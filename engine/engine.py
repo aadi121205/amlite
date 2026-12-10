@@ -514,6 +514,7 @@ PAGE_JS = r"""
 const CFG = window.__AMLITE_CFG;
 const QUALITY_BITRATE = {high: 256, standard: 64};  // MusicKit.PlaybackBitrate HIGH / STANDARD
 const qualityName = (b) => (Number(b) === QUALITY_BITRATE.standard ? 'standard' : 'high');
+const API_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE']);
 let bridge = null;
 const outbox = [];
 let music = null;
@@ -545,7 +546,9 @@ function errMsg(e) {
   const parts = [];
   if (code) parts.push(String(code));
   if (msg && String(msg) !== String(code)) parts.push(String(msg));
-  if (e.status && !parts.join(' ').includes(String(e.status))) parts.push('HTTP ' + e.status);
+  // MKError.responseError keeps the fetch Response in e.data
+  const status = e.status || (e.data && typeof e.data.status === 'number' ? e.data.status : 0);
+  if (status && !parts.join(' ').includes(String(status))) parts.push('HTTP ' + status);
   if (!parts.length) { try { return JSON.stringify(e); } catch (_) { return String(e); } }
   return parts.join(': ');
 }
@@ -652,7 +655,7 @@ function enrichQueue() {
   }
   const p = Promise.all([enrichPending].concat(jobs)).then(() => {
     // the now-playing item may have been reported before its lookup finished
-    const it = music.nowPlayingItem;
+    const it = music.nowPlayingItem || (prepared && prepared.item);
     const c = libCatalogId(it);
     if (c && catalogInfo.get(c) && catalogInfo.get(c).albumId) {
       const m = mapItem(it);
@@ -770,19 +773,56 @@ function sendTime(force) {
   ev('time', {position: num(music.currentPlaybackTime), duration: num(music.currentPlaybackDuration)});
 }
 
+// ---- prepared (paused) queue / start time -------------------------------------
+// setQueue {paused:true} loads the queue without playing: MusicKit then has no
+// nowPlayingItem, so the engine reports the item that `play` will start itself.
+let prepared = null;  // {item: MediaItem, startTime} until that item starts playing
+let startSeek = null; // {id, t}: fallback when MusicKit's playOptions are unavailable
+function queueTarget() {
+  const q = music.queue;
+  if (!q) return null;
+  if (typeof q.position === 'number' && q.position >= 0) return q.items[q.position] || null;
+  return q.nextPlayableItem || (q.items && q.items[0]) || null;
+}
+// MusicKit v3's own setQueue({startTime}) stores the start time for queue.nextPlayableItem,
+// which is the item *after* startWith once startWith is given. Store it for the item that
+// will really play: _mediaItemPlayback.playOptions (Map id -> {startTime}) is what
+// changeToMediaAtIndex/_playAccordingToPlaybackType read; fall back to a seek once it plays.
+function setStartTime(t) {
+  const it = queueTarget();
+  if (!it) return;
+  const mip = music._mediaItemPlayback;
+  if (mip && mip.playOptions instanceof Map) {
+    mip.playOptions.set(it.id, Object.assign({}, mip.playOptions.get(it.id), {startTime: t}));
+    startSeek = null;
+  } else startSeek = {id: it.id, t: t};
+}
+
 function wire() {
   const on = (n, f) => music.addEventListener(n, (e) => { try { f(e); } catch (err) { log(n + ' handler: ' + errMsg(err)); } });
   on('playbackStateDidChange', (e) => {
     const s = (e && e.state !== undefined) ? e.state : music.playbackState;
     const name = stateName(s);
+    if (prepared && !music.nowPlayingItem && name !== 'playing' && name !== 'loading') return;  // keep "paused"
     ev('state', {state: name});
+    if (name === 'playing' && startSeek && music.nowPlayingItem && music.nowPlayingItem.id === startSeek.id) {
+      const t = startSeek.t; startSeek = null;
+      music.seekToTime(t).catch((err) => log('start seek: ' + errMsg(err)));
+    }
     sendTime(true);
     if (name === 'completed' || name === 'stopped') resetFade();
     else scheduleFade();
   });
-  on('playbackTimeDidChange', () => sendTime(false));
-  on('playbackDurationDidChange', () => sendTime(true));
+  on('playbackTimeDidChange', () => { if (!prepared || music.nowPlayingItem) sendTime(false); });
+  on('playbackDurationDidChange', () => { if (!prepared || music.nowPlayingItem) sendTime(true); });
   on('nowPlayingItemDidChange', () => {
+    if (prepared && !music.nowPlayingItem) return;  // MusicKit's stop() inside setQueue
+    if (prepared && prepared.item.id !== music.nowPlayingItem.id) {
+      // skipped away from the prepared item: don't resume it mid-song later
+      const mip = music._mediaItemPlayback;
+      if (mip && mip.playOptions instanceof Map) mip.playOptions.delete(prepared.item.id);
+    }
+    prepared = null;
     // natural transition = the old item was fading out and nobody skipped
     const natural = fade.outSpan !== null && !fade.holdOff && fade.secs > 0 && !!music.nowPlayingItem;
     fade.holdOff = false; clearTimeout(fade.holdTimer);
@@ -815,14 +855,136 @@ function ids(req) {
   return v.map(String);
 }
 
+// ---- queue editing ----------------------------------------------------------
+// MusicKit v3 has no public queue-editing API. Its Queue class (music.queue) keeps
+// `_queueItems` (QueueItem {item, isAutoplay}) and `_itemIDs` in sync through
+// spliceQueueItems(start, deleteCount, queueItems), which also publishes `queueModified`
+// (the shuffler updates its unshuffled order) and `queueItemsDidChange` (the serial
+// controller re-prepares queue.nextPlayableItem; skipping / the natural end of a track
+// read queue.nextPlayableItemIndex, so the new order is followed). splice() is the same
+// with MediaItems (it loses the autoplay flag): only used if spliceQueueItems is missing.
+// Neither moves queue.position, so edits before the current item adjust `_position`.
+function editableQueue() {
+  const q = music && music.queue;
+  if (!q || !Array.isArray(q.items)) throw new Error('no queue');
+  if (typeof q.spliceQueueItems !== 'function' && typeof q.splice !== 'function')
+    throw new Error('this MusicKit version cannot edit the queue');
+  return q;
+}
+function qSplice(q, start, del, add) {
+  if (typeof q.spliceQueueItems === 'function') return q.spliceQueueItems(start, del, add || []);
+  return q.splice(start, del, add || []);
+}
+function qIndex(q, v, what) {
+  if (!Number.isInteger(v)) throw new Error(what + ' must be an integer');
+  if (v < 0 || v >= q.items.length) throw new Error(what + ' out of range: ' + v);
+  return v;
+}
+function qPos(q) { return typeof q.position === 'number' ? q.position : -1; }
+function removeFromQueue(req) {
+  const q = editableQueue();
+  const i = qIndex(q, req.index, 'index');
+  const pos = qPos(q);
+  if (i === pos) throw new Error('cannot remove the current item');
+  qSplice(q, i, 1);
+  if (i < pos) {
+    if (typeof q._position === 'number') q._position = pos - 1; else q.position = pos - 1;
+  }
+}
+function moveInQueue(req) {
+  const q = editableQueue();
+  const from = qIndex(q, req.from, 'from'), to = qIndex(q, req.to, 'to');
+  const pos = qPos(q);
+  if (from === pos || to === pos) throw new Error('cannot move the current item');
+  if (from < pos || to < pos) throw new Error('only upcoming items can be moved');
+  if (from === to) return;
+  const moved = qSplice(q, from, 1);
+  qSplice(q, to, 0, moved);
+}
+function clearQueue() {
+  const q = editableQueue();
+  const start = qPos(q) + 1;
+  if (start < q.items.length) qSplice(q, start, q.items.length - start);
+}
+
+// ---- stations -----------------------------------------------------------------
+function stationSeed(req) {
+  if (Array.isArray(req.ids) && req.ids.length) return String(req.ids[0]);
+  if (typeof req.itemId === 'string' && req.itemId) return req.itemId;
+  throw new Error('ids must be a non-empty array');
+}
+function apiData(r) { return r && r.data !== undefined ? r.data : r; }
+// Up to 10 song ids of an album / playlist (library or catalog) to seed a station.
+async function seedSongs(kind, id) {
+  const sf = CFG.storefront || music.storefrontId || 'us';
+  const lib = kind === 'album' ? id.startsWith('l.') : (id.startsWith('p.') || id.startsWith('i.'));
+  const path = lib ? '/v1/me/library/' + kind + 's/' + id + '/tracks'
+                   : '/v1/catalog/' + sf + '/' + kind + 's/' + id + '/tracks';
+  const body = apiData(await music.api.music(path, {limit: 100}));
+  const songs = ((body && body.data) || []).filter((x) => /(^|-)songs$/.test(String(x.type)));
+  if (!songs.length) throw new Error('no songs to seed a station from');
+  const step = Math.max(1, songs.length / 10);
+  const out = [];
+  for (let i = 0; i < songs.length && out.length < 10; i += step) out.push(String(songs[Math.floor(i)].id));
+  return out;
+}
+async function startStation(req) {
+  const id = stationSeed(req);
+  const kind = req.kind;
+  holdFade();
+  prepared = null; startSeek = null;
+  if (kind === 'song') {
+    // POST /v1/me/stations/continuous seeded with the song, then setQueue({item: station})
+    await music.setStationQueue({song: id, startPlaying: true});
+  } else if (kind === 'artist') {
+    // The catalog artist's own station (relationships.station); setStationQueue({artist})
+    // posts the artist id as a *song* seed, so it is only the fallback.
+    let st = null;
+    try {
+      const sf = CFG.storefront || music.storefrontId || 'us';
+      const body = apiData(await music.api.music('/v1/catalog/' + sf + '/artists/' + id, {include: 'station'}));
+      const rel = body && body.data && body.data[0] && body.data[0].relationships;
+      st = rel && rel.station && rel.station.data && rel.station.data[0] && rel.station.data[0].id;
+    } catch (e) { log('artist station lookup: ' + errMsg(e)); }
+    if (st) await music.setQueue({station: String(st), startPlaying: true});
+    else await music.setStationQueue({artist: id, startPlaying: true});
+  } else if (kind === 'album' || kind === 'playlist') {
+    // setStationQueue only takes song/artist seeds (or real station ids): seed a continuous
+    // station with up to 10 of the container's songs, like MusicKit's own autoplay does.
+    const seeds = await seedSongs(kind, id);
+    const loader = music.services && music.services.itemLoader;
+    if (loader && typeof loader.createAutoplayStation === 'function') {
+      const r = await loader.createAutoplayStation(seeds.map((s) => ({id: s, kind: 'song'})), {withTracks: false});
+      await music.setQueue({item: r.station, startPlaying: true});
+    } else await music.setStationQueue({song: seeds[0], startPlaying: true});
+  } else throw new Error('kind must be song, artist, album or playlist');
+  if (!music.isPlaying) await music.play();
+}
+
 async function dispatch(req) {
   switch (req.cmd) {
     case 'api': {
       if (typeof req.path !== 'string' || !req.path.startsWith('/')) throw new Error('path must start with /');
+      const method = req.method == null ? 'GET' : String(req.method).toUpperCase();
+      if (!API_METHODS.has(method)) throw new Error('method must be GET, POST, PUT or DELETE');
+      if (req.body != null && (typeof req.body !== 'object' || Array.isArray(req.body)))
+        throw new Error('body must be a JSON object');
       let path = req.path;
       if (CFG.storefront) path = path.split('{{storefrontId}}').join(CFG.storefront);
-      const r = await music.api.music(path, req.params || {});
-      return r && r.data !== undefined ? r.data : r;
+      // music.api.music(path, queryParams, {fetchOptions}) — APISession.request; the fetch
+      // options are merged over the session's (auth headers kept, headers merged).
+      const opts = {};
+      if (method !== 'GET' || req.body != null) {
+        opts.fetchOptions = {method: method};
+        if (req.body != null) {
+          opts.fetchOptions.body = JSON.stringify(req.body);
+          opts.fetchOptions.headers = {'Content-Type': 'application/json'};
+        }
+      }
+      const r = await music.api.music(path, req.params || {}, opts);
+      // r = {request, response, data}; data is undefined for empty bodies (202/204)
+      const d = r ? r.data : undefined;
+      return d !== undefined && d !== null && typeof d === 'object' ? d : {};
     }
     case 'authorize': {
       if (!music.isAuthorized) { await music.authorize(); }
@@ -843,11 +1005,31 @@ async function dispatch(req) {
         case 'station': opts.station = list[0]; break;
         default: throw new Error('unknown queue kind: ' + req.kind);
       }
+      const startTime = req.startTime == null ? 0 : Number(req.startTime);
+      if (!Number.isFinite(startTime) || startTime < 0) throw new Error('startTime must be a number >= 0');
+      const paused = req.paused === true;
       if (typeof req.shuffle === 'boolean') music.shuffleMode = req.shuffle ? 1 : 0;
       if (Number.isInteger(req.startIndex)) opts.startWith = req.startIndex;
-      opts.startPlaying = true;
+      else if (paused) opts.startWith = 0;  // so queue.position points at the prepared item
+      prepared = null; startSeek = null;
+      opts.startPlaying = false;
       await music.setQueue(opts);
-      if (!music.isPlaying) await music.play();
+      if (startTime > 0) setStartTime(startTime);
+      if (!paused) {
+        if (!music.isPlaying) await music.play();
+        return {};
+      }
+      if (music.isPlaying) await music.pause();
+      const it = queueTarget();
+      if (it && !music.nowPlayingItem) {
+        prepared = {item: it, startTime: startTime};
+        const m = mapItem(it);
+        lastItemAlbum = m ? m.albumId : undefined;
+        ev('item', {item: m});
+        ev('queue', queueInfo());
+        ev('state', {state: 'paused'});
+        ev('time', {position: startTime, duration: num(it.playbackDuration) / 1000});
+      }
       return {};
     }
     case 'play': await music.play(); return {};
@@ -857,9 +1039,16 @@ async function dispatch(req) {
       return {};
     case 'next': holdFade(); await music.skipToNextItem(); return {};
     case 'previous': holdFade(); await music.skipToPreviousItem(); return {};
-    case 'stop': resetFade(); await music.stop(); return {};
+    case 'stop': resetFade(); prepared = null; await music.stop(); return {};
     case 'seek':
       resetFade();
+      if (prepared && !music.nowPlayingItem) {  // paused, prepared queue: move the start time
+        const t = Math.min(Math.max(0, num(req.position)), num(prepared.item.playbackDuration) / 1000 || Infinity);
+        prepared.startTime = t;
+        setStartTime(t);
+        ev('time', {position: t, duration: num(prepared.item.playbackDuration) / 1000});
+        return {};
+      }
       await music.seekToTime(num(req.position));
       scheduleFade();
       return {};
@@ -898,6 +1087,10 @@ async function dispatch(req) {
       music.repeatMode = m; return {};
     }
     case 'setShuffle': music.shuffleMode = req.on ? 1 : 0; return {};
+    case 'removeFromQueue': removeFromQueue(req); ev('queue', queueInfo()); return {};
+    case 'moveInQueue': moveInQueue(req); ev('queue', queueInfo()); return {};
+    case 'clearQueue': clearQueue(); ev('queue', queueInfo()); return {};
+    case 'startStation': await startStation(req); return {};
     case 'getQueue': {
       try { await withTimeout(enrichQueue(), 5000, 'catalog lookup'); } catch (e) { log(errMsg(e)); }
       const q = music.queue;
@@ -1637,6 +1830,82 @@ class MockLibrary:
                                            "chart": name.startswith("Top "),
                                            "color": _COLORS[(j + 3) % len(_COLORS)]}
         self.playlist_popularity = {p: rnd2.random() for p in self.catalog_playlists}
+        # Artist pages, radio, personal mixes: a third RNG, so everything above is unchanged.
+        rnd3 = random.Random(9012)
+        single_n = 0
+        for ai, (arid, aname, genres) in enumerate(_ARTISTS):
+            for k in range(1 + ai % 2):  # 1-2 recent singles per artist, each one new song
+                single_n += 1
+                alid, sid = "1790%06d" % single_n, "1890%06d" % single_n
+                name = "%s %s" % (rnd3.choice(_ADJ), rnd3.choice(_NOUN))
+                date = "2026-%02d-%02d" % (rnd3.randrange(1, 12), rnd3.randrange(1, 28))
+                color = _COLORS[(ai * 3 + k + 7) % len(_COLORS)]
+                title = name + " - Single"
+                self.albums[alid] = {"id": alid, "name": title, "artistId": arid, "artist": aname,
+                                     "genres": genres, "year": 2026, "date": date, "color": color, "single": True}
+                self.songs[sid] = {"id": sid, "name": name, "artistId": arid, "artist": aname,
+                                   "albumId": alid, "album": title, "genres": genres,
+                                   "durationMs": rnd3.randrange(150, 260) * 1000 + rnd3.randrange(1000),
+                                   "isrc": "USAM126%05d" % (900 + single_n), "track": 1, "year": 2026,
+                                   "date": date, "color": color, "hasLyrics": True}
+                self.popularity[sid] = rnd3.random()
+                self.album_tracks[alid] = [sid]
+                self.artist_albums[arid].append(alid)
+        # personal mixes ("Made for You"), Apple-curated like the Discovery Mix above
+        lib_pool = list(self.lib_song_ids)
+        newest = sorted(self.songs, key=lambda x: (self.songs[x].get("date") or "%d" % self.songs[x]["year"]),
+                        reverse=True)
+
+        def by_genres(names):
+            return [x for x in self.songs if set(names) & set(self.songs[x]["genres"])]
+
+        for j, (name, short, pool, n) in enumerate([
+                ("Favorites Mix", "The songs you can't stop playing, updated every Wednesday.", lib_pool, 25),
+                ("New Music Mix", "Fresh releases picked for you, updated every Friday.", newest[:30], 25),
+                ("Chill Mix", "Mellow songs for winding down, updated every Sunday.",
+                 by_genres(["Singer/Songwriter", "Folk", "Shoegaze", "Synthwave"]), 20),
+                ("Get Up! Mix", "Upbeat songs to get you going, updated every Monday.",
+                 by_genres(["Dance", "Pop", "Electronic"]), 20)]):
+            pid = "pl.mock%010d" % (len(self.catalog_playlists) + 1)
+            self.catalog_playlists[pid] = {"id": pid, "name": name, "curator": "Apple Music",
+                                           "type": "personal-mix", "short": short,
+                                           "tracks": rnd3.sample(pool, min(n, len(pool))),
+                                           "color": _COLORS[(j + 11) % len(_COLORS)]}
+            self.playlist_popularity[pid] = rnd3.random()
+        self.personal_mixes = [p for p, v in self.catalog_playlists.items() if v["type"] == "personal-mix"]
+        # radio: rid -> {name, live, genres (None = any), short, personal}
+        self.station_meta = {
+            "ra.mock-1": {"name": "Mock Radio", "genres": None, "short": "A little of everything."},
+            "ra.mock-2": {"name": "Synth Station", "genres": ["Synthwave", "Electronic"],
+                          "short": "Analog dreams and neon nights."},
+            "ra.mock-live-1": {"name": "Mock 1", "live": True, "genres": None,
+                               "short": "The new music that matters, live."},
+            "ra.mock-live-2": {"name": "Mock Hits", "live": True, "genres": ["Pop", "Dance"],
+                               "short": "Songs you know and love, live."},
+            "ra.mock-live-3": {"name": "Mock Chill", "live": True, "genres": ["Singer/Songwriter", "Folk"],
+                               "short": "Laid-back sounds, live around the clock."},
+            "ra.u-mock-personal": {"name": "My Station", "genres": None, "personal": True,
+                                   "short": "Music based on what you play."},
+        }
+        self.station_genres = {}  # station-genre id -> {name, stations: [rid]}
+        for gi, (gname, genres) in enumerate([("Pop", ["Pop"]), ("Alternative", ["Alternative", "Indie Rock", "Shoegaze"]),
+                                              ("Electronic", ["Electronic", "Synthwave", "Dance"]),
+                                              ("R&B", ["R&B/Soul"]), ("Singer/Songwriter", ["Singer/Songwriter", "Folk"])]):
+            sgid = "51%08d" % (gi + 1)
+            rids = []
+            for si, fmt in enumerate(["%s Hits", "Pure %s", "%s Chill"]):
+                rid = "ra.mock-g%d-%d" % (gi + 1, si + 1)
+                self.station_meta[rid] = {"name": fmt % gname, "genres": genres,
+                                          "short": "%s stations, picked by our mock editors." % gname}
+                rids.append(rid)
+            self.station_genres[sgid] = {"name": gname, "stations": rids}
+        self.stations = {rid: m["name"] for rid, m in self.station_meta.items()}
+        # library writes / ratings / recently played containers (mutable state)
+        self.ratings = {}  # (type, id) -> 1 | -1
+        self.added_order = []  # ("albums"|"library-playlists", id), most recent first
+        self.recent_containers = [("albums", a) for a in list(self.albums)[2:5]] + \
+            [("playlists", p) for p in list(self.catalog_playlists)[:2]] + [("stations", "ra.mock-2")] + \
+            [("library-playlists", p) for p in list(self.library_playlists)[:1]]
 
     # ---- resource builders ----
     def art(self, color, label, w=3000):
@@ -1657,7 +1926,7 @@ class MockLibrary:
                 "artwork": self.art(s["color"], s["album"]),
                 "durationInMillis": s["durationMs"], "isrc": s["isrc"],
                 "genreNames": s["genres"] + ["Music"], "trackNumber": s["track"],
-                "discNumber": 1, "releaseDate": "%d-06-01" % s["year"],
+                "discNumber": 1, "releaseDate": s.get("date") or "%d-06-01" % s["year"],
                 "composerName": s["artist"], "url": url, "hasLyrics": s["hasLyrics"],
                 "hasTimeSyncedLyrics": s["hasLyrics"], "isAppleDigitalMaster": True,
                 "audioTraits": ["lossless", "lossy-stereo"],
@@ -1698,8 +1967,8 @@ class MockLibrary:
             "id": alid, "type": "albums", "href": "/v1/catalog/%s/albums/%s" % (self.sf, alid),
             "attributes": {
                 "name": a["name"], "artistName": a["artist"], "artwork": self.art(a["color"], a["name"]),
-                "genreNames": a["genres"] + ["Music"], "releaseDate": "%d-06-01" % a["year"],
-                "trackCount": len(self.album_tracks[alid]), "isSingle": False, "isComplete": True,
+                "genreNames": a["genres"] + ["Music"], "releaseDate": a.get("date") or "%d-06-01" % a["year"],
+                "trackCount": len(self.album_tracks[alid]), "isSingle": a["single"], "isComplete": True,
                 "isCompilation": False, "recordLabel": "Mock Records",
                 "copyright": "℗ %d Mock Records" % a["year"], "upc": "00%010d" % int(alid[2:]),
                 "url": "https://music.apple.com/%s/album/%s" % (self.sf, alid),
@@ -1730,9 +1999,12 @@ class MockLibrary:
 
     def artist_res(self, arid):
         a = self.artists[arid]
+        n_alb = sum(1 for x in self.artist_albums[arid] if not self.albums[x]["single"])
         return {"id": arid, "type": "artists", "href": "/v1/catalog/%s/artists/%s" % (self.sf, arid),
                 "attributes": {"name": a["name"], "genreNames": a["genres"],
                                "artwork": self.art("27272a", a["name"], 2400),
+                               "editorialNotes": {"short": "%s makes mock %s music, %d albums and counting."
+                                                  % (a["name"], a["genres"][0].lower(), n_alb)},
                                "url": "https://music.apple.com/%s/artist/%s" % (self.sf, arid)},
                 "relationships": {"albums": {"href": "/v1/catalog/%s/artists/%s/albums" % (self.sf, arid),
                                              "data": [{"id": x, "type": "albums"} for x in self.artist_albums[arid]]}}}
@@ -1778,19 +2050,69 @@ class MockLibrary:
 
     def lib_playlist_res(self, pid):
         p = self.library_playlists[pid]
+        pp = {"id": pid, "kind": "playlist", "isLibrary": True}
+        if p.get("catalogId"):
+            pp["globalId"] = p["catalogId"]
         return {"id": pid, "type": "library-playlists", "href": "/v1/me/library/playlists/%s" % pid,
-                "attributes": {"name": p["name"], "canEdit": True, "isPublic": False, "hasCatalog": False,
-                               "description": {"standard": "My mock playlist"},
+                "attributes": {"name": p["name"], "canEdit": not p.get("catalogId"), "isPublic": False,
+                               "hasCatalog": bool(p.get("catalogId")),
+                               "description": {"standard": p.get("description", "My mock playlist")},
                                "artwork": self.art(p["color"], p["name"], 1080),
                                "dateAdded": "2025-01-02T10:00:00Z", "lastModifiedDate": "2026-11-30T10:00:00Z",
-                               "playParams": {"id": pid, "kind": "playlist", "isLibrary": True}}}
+                               "playParams": pp}}
+
+    def station_info(self, rid):
+        """Station metadata for curated/live/genre/personal stations and the dynamic
+        `ra.<songId>` (song station) / `ra.<artistId>` (artist station) ids; None if unknown."""
+        rid = str(rid)
+        if rid in self.station_meta:
+            return self.station_meta[rid]
+        x = rid[3:] if rid.startswith("ra.") else None
+        if x in self.artists:
+            a = self.artists[x]
+            return {"name": "%s Station" % a["name"], "genres": a["genres"], "artistId": x,
+                    "short": "Songs by %s and artists like them." % a["name"]}
+        sid = self.to_catalog_song(x) if x else None
+        if sid:
+            s = self.songs[sid]
+            return {"name": "%s Station" % s["name"], "genres": s["genres"], "songId": sid,
+                    "short": "Inspired by %s by %s." % (s["name"], s["artist"])}
+        return None
 
     def station_res(self, rid):
-        return {"id": rid, "type": "stations", "href": "/v1/catalog/%s/stations/%s" % (self.sf, rid),
-                "attributes": {"name": self.stations[rid], "isLive": False,
-                               "artwork": self.art("0f172a", self.stations[rid], 1080),
-                               "playParams": {"id": rid, "kind": "radioStation", "format": "stream"},
-                               "url": "https://music.apple.com/%s/station/%s" % (self.sf, rid)}}
+        m = self.station_info(rid)
+        if m is None:
+            raise KeyError(rid)
+        live = bool(m.get("live"))
+        attrs = {"name": m["name"], "isLive": live, "artwork": self.art("0f172a" if not live else "b91c1c", m["name"], 1080),
+                 "editorialNotes": {"name": m["name"], "short": m["short"], "tagline": m["short"]},
+                 "playParams": {"id": rid, "kind": "radioStation", "format": "stream", "stationHash": "mock",
+                                "hasDrm": live},
+                 "mediaKind": "audio", "isPersonalized": bool(m.get("personal")),
+                 "url": "https://music.apple.com/%s/station/%s" % (self.sf, rid)}
+        if live:
+            attrs["stationProviderName"] = "Mock Music"
+        return {"id": rid, "type": "stations", "href": "/v1/catalog/%s/stations/%s" % (self.sf, rid), "attributes": attrs}
+
+    def container_res(self, kind, cid):
+        """Resource for a recently-played / recently-added container."""
+        if kind == "albums":
+            return self.album_res(cid)
+        if kind == "playlists":
+            return self.playlist_res(cid)
+        if kind == "stations":
+            return self.station_res(cid)
+        if kind == "library-albums":
+            return self.lib_album_res(cid[2:] if cid.startswith("l.") else cid)
+        return self.lib_playlist_res(cid)
+
+    def played(self, kind, cid):
+        """Remember a container that started playing (for /v1/me/recent/played)."""
+        key = (kind, cid)
+        if key in self.recent_containers:
+            self.recent_containers.remove(key)
+        self.recent_containers.insert(0, key)
+        del self.recent_containers[30:]
 
     def lyrics_ttml(self, sid):
         s = self.songs[sid]
@@ -1906,10 +2228,247 @@ def _mock_charts(lib, params):
     return {"results": results, "meta": {"results": {"order": order}}}
 
 
-def mock_api(lib, path, params, authorized):
+_VIEW_TITLES = {"top-songs": "Top Songs", "full-albums": "Albums", "singles": "Singles & EPs",
+                "similar-artists": "Similar Artists", "latest-release": "Latest Release"}
+
+
+def _csv(v):
+    if isinstance(v, list):
+        v = ",".join(str(x) for x in v)
+    return [x.strip() for x in str(v or "").split(",") if x.strip()]
+
+
+def _artist_view(lib, arid, name, params, limit_key="limit"):
+    """One artist view, shaped like Apple's: {href, attributes:{title}, data, next?}."""
+    href = "/v1/catalog/%s/artists/%s/view/%s" % (lib.sf, arid, name)
+    albums = sorted(lib.artist_albums[arid], key=lambda a: lib.albums[a].get("date") or "%d-06-01" % lib.albums[a]["year"],
+                    reverse=True)
+    if name == "top-songs":
+        songs = sorted((x for x, v in lib.songs.items() if v["artistId"] == arid), key=lambda x: -lib.popularity[x])
+        items, lim = [lib.song_res(x) for x in songs], (10, 20)
+    elif name == "full-albums":
+        items, lim = [lib.album_res(a) for a in albums if not lib.albums[a]["single"]], (10, 25)
+    elif name == "singles":
+        items, lim = [lib.album_res(a) for a in albums if lib.albums[a]["single"]], (10, 25)
+    elif name == "latest-release":
+        items, lim = [lib.album_res(a) for a in albums[:1]], (1, 1)
+    else:  # similar-artists
+        g = set(lib.artists[arid]["genres"])
+        others = sorted((a for a in lib.artists if a != arid), key=lambda a: (-len(g & set(lib.artists[a]["genres"])), a))
+        items, lim = [lib.artist_res(a) for a in others], (10, 20)
+    p = dict(params)
+    if limit_key != "limit":
+        p.pop("limit", None)
+        if limit_key in params:
+            p["limit"] = params[limit_key]
+    out = _page(items, p, href, *lim)
+    out["href"] = href
+    out["attributes"] = {"title": _VIEW_TITLES[name]}
+    return out
+
+
+def _mock_stations(lib, params, authorized):
+    """GET /v1/catalog/{sf}/stations: ids=…, filter[featured]=apple-music-live-radio, filter[identity]=personal."""
+    if params.get("ids"):
+        return {"data": [lib.station_res(r) for r in _csv(params["ids"]) if lib.station_info(r)]}
+    featured = str(params.get("filter[featured]") or "")
+    identity = str(params.get("filter[identity]") or "")
+    if featured:
+        if featured != "apple-music-live-radio":
+            raise ApiError("400 Bad Request: unknown filter[featured] %s" % featured)
+        return {"data": [lib.station_res(r) for r, m in lib.station_meta.items() if m.get("live")]}
+    if identity:
+        if identity != "personal":
+            raise ApiError("400 Bad Request: unknown filter[identity] %s" % identity)
+        if not authorized:
+            raise ApiError("401 Unauthorized: user is not signed in (call authorize)")
+        return {"data": [lib.station_res(r) for r, m in lib.station_meta.items() if m.get("personal")]}
+    raise ApiError("400 Bad Request: missing ids or filter")
+
+
+def _search_pools(lib, term):
+    words = term.split()
+
+    def hit(*fields):
+        hay = " ".join(fields).lower()
+        return all(w in hay for w in words)
+
+    return {
+        "artists": [lib.artist_res(a) for a, v in lib.artists.items() if hit(v["name"])],
+        "songs": [lib.song_res(x) for x in sorted((x for x, v in lib.songs.items() if hit(v["name"], v["artist"], v["album"])),
+                                                   key=lambda x: -lib.popularity[x])],
+        "albums": [lib.album_res(a) for a, v in lib.albums.items() if hit(v["name"], v["artist"])],
+        "playlists": [lib.playlist_res(p) for p, v in lib.catalog_playlists.items() if hit(v["name"])],
+        "stations": [lib.station_res(r) for r, v in lib.stations.items() if hit(v)],
+    }
+
+
+def _top_results(pools, types, n):
+    """Mixed best matches: the first hit of each type in turn (artists first), at most n."""
+    out, i = [], 0
+    while len(out) < n:
+        added = False
+        for t in ("artists", "songs", "albums", "playlists", "stations"):
+            if t in types and i < len(pools[t]) and len(out) < n:
+                out.append(pools[t][i])
+                added = True
+        if not added:
+            break
+        i += 1
+    return out
+
+
+def _mock_suggestions(lib, params):
+    term = str(params.get("term", "")).strip().lower()
+    if not term:
+        raise ApiError("400 Bad Request: missing term")
+    kinds = _csv(params.get("kinds") or "terms")
+    if not set(kinds) <= {"terms", "topResults"}:
+        raise ApiError("400 Bad Request: kinds must be terms and/or topResults")
+    types = _csv(params.get("types") or "songs,albums,artists,playlists")
+    limit = _int(params, "limit", 10, 1, 20)
+    out = []
+    if "terms" in kinds:
+        names = [v["name"] for v in lib.artists.values()] + \
+            [v["name"] for x, v in sorted(lib.songs.items(), key=lambda kv: -lib.popularity[kv[0]])] + \
+            [v["name"] for v in lib.albums.values()] + [v["name"] for v in lib.catalog_playlists.values()]
+        seen = []
+        for nm in names:
+            low = re.sub(r"\s+-\s+single$|\s*\(feat\..*\)$", "", nm.lower())
+            if term in low and low not in seen:
+                seen.append(low)
+        seen.sort(key=lambda x: (not x.startswith(term), len(x)))
+        for low in seen[:max(1, limit // 2)]:
+            out.append({"kind": "terms", "searchTerm": low, "displayTerm": low})
+    if "topResults" in kinds:
+        pools = _search_pools(lib, term)
+        for r in _top_results(pools, set(types), max(1, limit - len(out))):
+            out.append({"kind": "topResults", "content": r})
+    return {"results": {"suggestions": out}}
+
+
+def _body_data(body, what):
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, list) or not all(isinstance(x, dict) and x.get("id") for x in data):
+        raise ApiError("400 Bad Request: %s must be {\"data\":[{\"id\",\"type\"}]}" % what)
+    return data
+
+
+_RATING_TYPES = ("songs", "albums", "playlists", "library-songs", "library-albums", "library-playlists")
+
+
+def _rating_target(lib, rtype, rid):
+    ok = {"songs": lambda: rid in lib.songs, "albums": lambda: rid in lib.albums,
+          "playlists": lambda: rid in lib.catalog_playlists,
+          "library-songs": lambda: rid.startswith("i.") and rid[2:] in lib.lib_song_ids,
+          "library-albums": lambda: rid.startswith("l.") and rid[2:] in lib.lib_album_ids,
+          "library-playlists": lambda: rid in lib.library_playlists}[rtype]()
+    if not ok:
+        raise ApiError("404 Not Found: %s %s" % (rtype, rid))
+
+
+def _rating_res(rtype, rid, value):
+    return {"data": [{"id": rid, "type": "ratings", "href": "/v1/me/ratings/%s/%s" % (rtype, rid),
+                      "attributes": {"value": value}}]}
+
+
+def _mock_write(lib, path, params, method, body):
+    """POST/PUT/DELETE endpoints (library adds, playlist creation/editing, ratings)."""
+    mm = re.fullmatch(r"/v1/me/ratings/([^/]+)/([^/]+)", path)
+    if mm:
+        rtype, rid = mm.group(1), mm.group(2)
+        if rtype not in _RATING_TYPES:
+            raise ApiError("400 Bad Request: unknown rating type %s" % rtype)
+        if method == "DELETE":
+            lib.ratings.pop((rtype, rid), None)
+            return {}
+        if method != "PUT":
+            raise ApiError("405 Method Not Allowed: %s %s" % (method, path))
+        _rating_target(lib, rtype, rid)
+        attrs = body.get("attributes") if isinstance(body, dict) else None
+        value = attrs.get("value") if isinstance(attrs, dict) else None
+        if not isinstance(body, dict) or body.get("type") != "rating" or value not in (1, -1) or isinstance(value, bool):
+            raise ApiError('400 Bad Request: body must be {"type":"rating","attributes":{"value":1|-1}}')
+        lib.ratings[(rtype, rid)] = value
+        return _rating_res(rtype, rid, value)
+    if method != "POST":
+        raise ApiError("405 Method Not Allowed: %s %s" % (method, path))
+    if path == "/v1/me/library":
+        songs, albums, pls = (_csv(params.get("ids[%s]" % k)) for k in ("songs", "albums", "playlists"))
+        if not (songs or albums or pls):
+            raise ApiError("400 Bad Request: missing ids[songs] / ids[albums] / ids[playlists]")
+        for x in songs:
+            if x not in lib.songs:
+                raise ApiError("404 Not Found: song %s" % x)
+        for x in albums:
+            if x not in lib.albums:
+                raise ApiError("404 Not Found: album %s" % x)
+        for x in pls:
+            if x not in lib.catalog_playlists:
+                raise ApiError("404 Not Found: playlist %s" % x)
+        new_songs = list(songs) + [t for a in albums for t in lib.album_tracks[a]]
+        for x in new_songs:
+            if x not in lib.lib_song_ids:
+                lib.lib_song_ids.append(x)
+        lib.lib_album_ids = sorted(set(lib.lib_album_ids) | {lib.songs[x]["albumId"] for x in new_songs})
+        for a in albums + [lib.songs[x]["albumId"] for x in songs]:
+            key = ("library-albums", "l." + a)
+            if key in lib.added_order:
+                lib.added_order.remove(key)
+            lib.added_order.insert(0, key)
+        for x in pls:
+            if not any(v.get("catalogId") == x for v in lib.library_playlists.values()):
+                c = lib.catalog_playlists[x]
+                pid = "p.Mock%04d" % (len(lib.library_playlists) + 1)
+                lib.library_playlists[pid] = {"id": pid, "name": c["name"], "tracks": list(c["tracks"]),
+                                              "color": c["color"], "catalogId": x, "description": c["short"]}
+                lib.added_order.insert(0, ("library-playlists", pid))
+        return {}  # Apple: 202 Accepted, empty body
+    if path == "/v1/me/library/playlists":
+        attrs = body.get("attributes") if isinstance(body, dict) else None
+        if not isinstance(attrs, dict) or not str(attrs.get("name") or "").strip():
+            raise ApiError("400 Bad Request: attributes.name is required")
+        tracks = []
+        rel = body.get("relationships") or {}
+        if rel:
+            for t in _body_data(rel.get("tracks"), "relationships.tracks"):
+                c = lib.to_catalog_song(t["id"])
+                if c is None:
+                    raise ApiError("404 Not Found: song %s" % t["id"])
+                tracks.append(c)
+        pid = "p.Mock%04d" % (len(lib.library_playlists) + 1)
+        lib.library_playlists[pid] = {"id": pid, "name": str(attrs["name"]).strip(), "tracks": tracks,
+                                      "color": _COLORS[len(lib.library_playlists) % len(_COLORS)],
+                                      "description": str(attrs.get("description") or "")}
+        lib.added_order.insert(0, ("library-playlists", pid))
+        return {"data": [lib.lib_playlist_res(pid)]}  # Apple: 201 Created
+    mm = re.fullmatch(r"/v1/me/library/playlists/([^/]+)/tracks", path)
+    if mm:
+        pid = mm.group(1)
+        if pid not in lib.library_playlists:
+            raise ApiError("404 Not Found: library playlist %s" % pid)
+        if lib.library_playlists[pid].get("catalogId"):
+            raise ApiError("403 Forbidden: playlist %s is not editable" % pid)
+        add = []
+        for t in _body_data(body, "body"):
+            c = lib.to_catalog_song(t["id"])
+            if c is None:
+                raise ApiError("404 Not Found: song %s" % t["id"])
+            add.append(c)
+        lib.library_playlists[pid]["tracks"] += add
+        return {}  # Apple: 204 No Content
+    raise ApiError("404 Not Found: %s %s (not implemented in mock)" % (method, path))
+
+
+def mock_api(lib, path, params, authorized, method="GET", body=None):
     params = params or {}
     if not isinstance(params, dict):
         raise ApiError("400 Bad Request: params must be an object")
+    method = "GET" if method is None else str(method).upper()
+    if method not in ("GET", "POST", "PUT", "DELETE"):
+        raise ApiError("method must be GET, POST, PUT or DELETE")
+    if body is not None and not isinstance(body, dict):
+        raise ApiError("body must be a JSON object")
     if "?" in path:
         # `next` hrefs carry their query (offset=...); explicit params win
         from urllib.parse import parse_qsl
@@ -1918,35 +2477,31 @@ def mock_api(lib, path, params, authorized):
         params = dict(dict(parse_qsl(qs)), **params)
     path = path.rstrip("/")
     sf = lib.sf
-    if path.startswith("/v1/me/") and not authorized:
+    if (path.startswith("/v1/me/") or path == "/v1/me") and not authorized:
         raise ApiError("401 Unauthorized: user is not signed in (call authorize)")
+    if method != "GET":
+        if not path.startswith("/v1/me/"):
+            raise ApiError("405 Method Not Allowed: %s %s" % (method, path))
+        return _mock_write(lib, path, params, method, body)
 
     m = re.fullmatch(r"/v1/catalog/[^/]+/(.+)", path)
     if m:
         rest = m.group(1)
+        if rest == "search/suggestions":
+            return _mock_suggestions(lib, params)
         if rest == "search":
             term = str(params.get("term", "")).strip().lower()
             if not term:
                 raise ApiError("400 Bad Request: missing term")
-            types = params.get("types", "songs,albums,artists,playlists")
-            if isinstance(types, list):
-                types = ",".join(types)
-            types = [t.strip() for t in str(types).split(",") if t.strip()]
+            types = _csv(params.get("types", "songs,albums,artists,playlists"))
             limit = _int(params, "limit", 5, 1, 25)
-            words = term.split()
-
-            def hit(*fields):
-                hay = " ".join(fields).lower()
-                return all(w in hay for w in words)
-
             results, order = {}, []
-            pools = {
-                "songs": [lib.song_res(s) for s, v in lib.songs.items() if hit(v["name"], v["artist"], v["album"])],
-                "albums": [lib.album_res(a) for a, v in lib.albums.items() if hit(v["name"], v["artist"])],
-                "artists": [lib.artist_res(a) for a, v in lib.artists.items() if hit(v["name"])],
-                "playlists": [lib.playlist_res(p) for p, v in lib.catalog_playlists.items() if hit(v["name"])],
-                "stations": [lib.station_res(r) for r, v in lib.stations.items() if hit(v)],
-            }
+            pools = _search_pools(lib, term)
+            if "topResults" in _csv(params.get("with")):
+                top = _top_results(pools, set(types), 6)
+                if top:
+                    results["top"] = {"data": top}
+                    order.append("top")
             for t in types:
                 if t not in pools:
                     continue
@@ -2001,27 +2556,55 @@ def mock_api(lib, path, params, authorized):
             if not want:
                 raise ApiError("400 Bad Request: missing ids")
             return {"data": [lib.song_res(s) for s in want if s in lib.songs]}
-        mm = re.fullmatch(r"artists/([^/]+)(/view/(similar-artists|top-songs))?", rest)
+        if rest == "artists":
+            want = _csv(params.get("ids"))
+            if not want:
+                raise ApiError("400 Bad Request: missing ids")
+            return {"data": [lib.artist_res(a) for a in want if a in lib.artists]}
+        mm = re.fullmatch(r"artists/([^/]+)(/view/([^/]+))?", rest)
         if mm:
             arid = mm.group(1)
             if arid not in lib.artists:
                 raise ApiError("404 Not Found: artist %s" % arid)
             view = mm.group(3)
-            href = "/v1/catalog/%s/%s" % (sf, rest)
-            if view is None:
-                return {"data": [lib.artist_res(arid)]}
-            if view == "top-songs":
-                songs = sorted((s for s, v in lib.songs.items() if v["artistId"] == arid),
-                               key=lambda s: -lib.popularity[s])
-                out = _page([lib.song_res(s) for s in songs], params, href, 10, 20)
-                out["attributes"] = {"title": "Top Songs"}
-                return out
-            g = set(lib.artists[arid]["genres"])
-            others = sorted((a for a in lib.artists if a != arid),
-                            key=lambda a: (-len(g & set(lib.artists[a]["genres"])), a))
-            out = _page([lib.artist_res(a) for a in others], params, href, 10, 20)
-            out["attributes"] = {"title": "Similar Artists"}
-            return out
+            if view is not None:
+                if view not in _VIEW_TITLES:
+                    raise ApiError("404 Not Found: artist view %s" % view)
+                return _artist_view(lib, arid, view, params)
+            r = lib.artist_res(arid)
+            inc = _csv(params.get("include"))
+            if "albums" in inc:
+                r["relationships"]["albums"]["data"] = [lib.album_res(a) for a in lib.artist_albums[arid]]
+            if "station" in inc:
+                r["relationships"]["station"] = {"href": "/v1/catalog/%s/artists/%s/station" % (sf, arid),
+                                                 "data": [lib.station_res("ra." + arid)]}
+            if "genres" in inc:
+                r["relationships"]["genres"] = {"data": [lib.genre_res(g) for g, v in lib.genres.items()
+                                                         if v["name"] in lib.artists[arid]["genres"]]}
+            views = _csv(params.get("views"))
+            bad = [v for v in views if v not in _VIEW_TITLES]
+            if bad:
+                raise ApiError("400 Bad Request: unknown views %s" % ",".join(bad))
+            if views:
+                r["views"] = {v: _artist_view(lib, arid, v, params, "limit[views]") for v in views}
+            return {"data": [r]}
+        if rest == "stations":
+            return _mock_stations(lib, params, authorized)
+        mm = re.fullmatch(r"stations/([^/]+)", rest)
+        if mm:
+            if not lib.station_info(mm.group(1)):
+                raise ApiError("404 Not Found: station %s" % mm.group(1))
+            return {"data": [lib.station_res(mm.group(1))]}
+        if rest == "station-genres":
+            return {"data": [{"id": g, "type": "station-genres", "href": "/v1/catalog/%s/station-genres/%s" % (sf, g),
+                              "attributes": {"name": v["name"]}} for g, v in lib.station_genres.items()]}
+        mm = re.fullmatch(r"station-genres/([^/]+)/stations", rest)
+        if mm:
+            g = lib.station_genres.get(mm.group(1))
+            if g is None:
+                raise ApiError("404 Not Found: station genre %s" % mm.group(1))
+            return _page([lib.station_res(r) for r in g["stations"]], params,
+                         "/v1/catalog/%s/%s" % (sf, rest), 25, 100)
         mm = re.fullmatch(r"playlists/([^/]+)(/tracks)?", rest)
         if mm:
             pid = mm.group(1)
@@ -2058,9 +2641,12 @@ def mock_api(lib, path, params, authorized):
         return {"data": [r]}
     if path == "/v1/me/library/recently-added":
         # Like Apple: library albums/playlists mixed with catalog albums, at most 25 per page.
-        items = [lib.lib_album_res(a) for a in lib.lib_album_ids[:6]] + \
-                [lib.lib_playlist_res(p) for p in lib.library_playlists] + \
-                [lib.album_res(a) for a in list(lib.albums)[-4:]]
+        # (items added through POST /v1/me/library or created playlists come first)
+        added = [lib.container_res(k, i) for k, i in lib.added_order]
+        seen = {(r["type"], r["id"]) for r in added}
+        items = added + [r for r in [lib.lib_album_res(a) for a in lib.lib_album_ids[:6]] +
+                         [lib.lib_playlist_res(p) for p in lib.library_playlists] +
+                         [lib.album_res(a) for a in list(lib.albums)[-4:]] if (r["type"], r["id"]) not in seen]
         return _page(items, params, path, 10, 25)
     mm = re.fullmatch(r"/v1/me/library/playlists/([^/]+)(/tracks)?", path)
     if mm:
@@ -2072,20 +2658,58 @@ def mock_api(lib, path, params, authorized):
         return _page([lib.lib_song_res(s) for s in lib.library_playlists[pid]["tracks"]], params, path, 100, 300)
     if path == "/v1/me/recent/played/tracks":
         return _page([lib.song_res(s) for s in lib.recent], params, path, 10, 30)
+    if path == "/v1/me/recent/played":
+        # recently played containers (albums / playlists / stations), newest first
+        return _page([lib.container_res(k, i) for k, i in lib.recent_containers], params, path, 10, 30)
+    if path == "/v1/me/recent/radio-stations":
+        return _page([lib.container_res(k, i) for k, i in lib.recent_containers if k == "stations"],
+                     params, path, 10, 30)
+    mm = re.fullmatch(r"/v1/me/ratings/([^/]+)/([^/]+)", path)
+    if mm:
+        rtype, rid = mm.group(1), mm.group(2)
+        if rtype not in _RATING_TYPES:
+            raise ApiError("400 Bad Request: unknown rating type %s" % rtype)
+        if (rtype, rid) not in lib.ratings:
+            raise ApiError("404 Not Found: no rating for %s %s" % (rtype, rid))
+        return _rating_res(rtype, rid, lib.ratings[(rtype, rid)])
+    mm = re.fullmatch(r"/v1/me/ratings/([^/]+)", path)
+    if mm:
+        rtype = mm.group(1)
+        if rtype not in _RATING_TYPES:
+            raise ApiError("400 Bad Request: unknown rating type %s" % rtype)
+        want = _csv(params.get("ids"))
+        if not want:
+            raise ApiError("400 Bad Request: missing ids")
+        return {"data": [_rating_res(rtype, i, lib.ratings[(rtype, i)])["data"][0]
+                         for i in want if (rtype, i) in lib.ratings]}
     if path == "/v1/me/history/heavy-rotation":
         items = [lib.album_res(a) for a in list(lib.albums)[:6]] + \
                 [lib.playlist_res(p) for p in list(lib.catalog_playlists)[:2]]
         return _page(items, params, path, 10, 25)
     if path == "/v1/me/recommendations":
+        newest = sorted(lib.albums, key=lambda a: lib.albums[a].get("date") or "%d-06-01" % lib.albums[a]["year"],
+                        reverse=True)
+        fav = lib.artists[lib.songs[lib.lib_song_ids[0]]["artistId"]]
+        fav_g = set(fav["genres"])
+        like_fav = [a for a in lib.albums if fav_g & set(lib.albums[a]["genres"])
+                    and lib.albums[a]["artistId"] != fav["id"] and not lib.albums[a]["single"]]
         groups = [
             ("6-mockMadeForYou", "Made for You", ["playlists"],
-             [lib.playlist_res(p) for p in list(lib.catalog_playlists)[:4]]),
-            ("6-mockRecentlyPlayed", "Recently Played", ["albums"],
-             [lib.album_res(a) for a in list(lib.albums)[:5]]),
+             [lib.playlist_res(p) for p in lib.personal_mixes]),
+            ("6-mockRecentlyPlayed", "Recently Played", ["albums", "playlists", "stations"],
+             [lib.container_res(k, i) for k, i in lib.recent_containers[:8]]),
             ("6-mockNewReleases", "New Releases for You", ["albums"],
-             [lib.album_res(a) for a in list(lib.albums)[-6:]]),
+             [lib.album_res(a) for a in newest[:8]]),
+            ("6-mockBecauseYouListened", "Because You Listened to %s" % fav["name"], ["albums"],
+             [lib.album_res(a) for a in like_fav[:8]]),
             ("6-mockStations", "Stations for You", ["stations"],
-             [lib.station_res(r) for r in lib.stations]),
+             [lib.station_res(r) for r in ["ra.u-mock-personal", "ra." + fav["id"], "ra.mock-1", "ra.mock-2",
+                                           "ra.mock-g1-1", "ra.mock-g3-2"]]),
+            ("6-mockTopPicks", "Top Picks for You", ["playlists", "albums"],
+             [lib.playlist_res(p) for p in lib.personal_mixes[:2]] +
+             [lib.playlist_res(p) for p in sorted((p for p, v in lib.catalog_playlists.items() if v["type"] == "editorial"),
+                                                  key=lambda p: -lib.playlist_popularity[p])[:3]] +
+             [lib.album_res(a) for a in newest[:2]]),
         ]
         data = [{"id": gid, "type": "personal-recommendation", "href": "/v1/me/recommendations/" + gid,
                  "attributes": {"title": {"stringForDisplay": title}, "kind": "music-recommendations",
@@ -2179,10 +2803,11 @@ class MockPlayer:
         gout = curve(max(0.0, rem) / self.out_span) if self.out_span is not None else 1.0
         self.fade_gain = gin * gout
 
-    def go(self, idx, play=True):
+    def go(self, idx, play=True, t=0.0):
+        """Make queue[idx] current at time t; play=False leaves the state to the caller."""
         self.reset_fade()
         self.pos = idx
-        self.t = 0.0
+        self.t = max(0.0, min(float(t), self.dur()))
         event("item", item=self.item(self.queue[idx]))
         self.emit_queue()
         if play:
@@ -2199,6 +2824,37 @@ class MockPlayer:
     def station_songs(self, n, exclude=()):
         pool = [s for s in self.lib.songs if s not in exclude] or list(self.lib.songs)
         return self.rnd.sample(pool, min(n, len(pool)))
+
+    def similar_songs(self, genres, n, exclude=()):
+        """n random songs, those sharing a genre with `genres` first."""
+        g = set(genres or ())
+        match = [s for s in self.lib.songs if s not in exclude and (not g or g & set(self.lib.songs[s]["genres"]))]
+        other = [s for s in self.lib.songs if s not in exclude and s not in match]
+        self.rnd.shuffle(match)
+        self.rnd.shuffle(other)
+        return (match + other)[:n]
+
+    def station_queue(self, rid):
+        """Songs for a station id: curated/live/genre/personal stations, `ra.<artistId>`, `ra.<songId>`."""
+        m = self.lib.station_info(rid)
+        if m is None:
+            raise ApiError("station not found: %s" % rid)
+        if m.get("songId"):
+            seed = m["songId"]
+            return [seed] + self.similar_songs(m["genres"], 9, {seed})
+        if m.get("artistId"):
+            own = [s for s, v in self.lib.songs.items() if v["artistId"] == m["artistId"]]
+            picks = self.rnd.sample(own, min(4, len(own)))
+            rest = self.similar_songs(m["genres"], 10 - len(picks), set(own))
+            q = picks[1:] + rest
+            self.rnd.shuffle(q)
+            return picks[:1] + q
+        if m.get("personal"):
+            pool = self.lib.lib_song_ids
+            return self.rnd.sample(pool, min(10, len(pool)))
+        if m.get("genres"):
+            return self.similar_songs(m["genres"], 10)
+        return self.station_songs(10)
 
     def finish(self):
         self.reset_fade()
@@ -2256,7 +2912,7 @@ class MockPlayer:
         path = req.get("path")
         if not isinstance(path, str) or not path.startswith("/"):
             raise ApiError("path must start with /")
-        return mock_api(self.lib, path, req.get("params"), self.authorized)
+        return mock_api(self.lib, path, req.get("params"), self.authorized, req.get("method"), req.get("body"))
 
     def cmd_authorize(self, req):
         if not self.authorized:
@@ -2298,16 +2954,15 @@ class MockPlayer:
             else:
                 raise ApiError("playlist not found: %s" % pid)
         elif kind == "station":
-            sid = ids[0]
-            if sid in lib.stations:
-                q = self.station_songs(10)
-            elif sid.startswith("ra.") and lib.to_catalog_song(sid[3:]):
-                seed = lib.to_catalog_song(sid[3:])
-                q = [seed] + self.station_songs(9, {seed})
-            else:
-                raise ApiError("station not found: %s" % sid)
+            q = self.station_queue(ids[0])
         else:
             raise ApiError("unknown queue kind: %s" % kind)
+        start_time = req.get("startTime")
+        if start_time is None:
+            start_time = 0.0
+        elif not isinstance(start_time, (int, float)) or isinstance(start_time, bool) or not start_time >= 0:
+            raise ApiError("startTime must be a number >= 0")
+        paused = req.get("paused") is True
         if isinstance(req.get("shuffle"), bool):
             self.shuffle = req["shuffle"]
         start = req.get("startIndex")
@@ -2320,8 +2975,22 @@ class MockPlayer:
             q.insert(0, first)
             start = 0
         self.queue = q
-        self.go(start)
+        if kind == "album":
+            lib.played("library-albums" if ids[0].startswith("l.") else "albums", ids[0])
+        elif kind == "playlist":
+            lib.played("library-playlists" if ids[0] in lib.library_playlists else "playlists", ids[0])
+        elif kind == "station":
+            lib.played("stations", ids[0])
+        self.start_at(start, float(start_time), paused)
         return {}
+
+    def start_at(self, idx, start_time=0.0, paused=False):
+        """go(idx), then seek to start_time; paused: prepare only (state "paused")."""
+        if not paused:
+            self.go(idx, t=start_time)
+            return
+        self.go(idx, play=False, t=start_time)
+        self.set_state("paused")
 
     def cmd_play(self, req):
         if not self.queue:
@@ -2463,6 +3132,95 @@ class MockPlayer:
             self.queue = list(self.orig)
             self.pos = self.queue.index(cur)
         self.emit_queue()
+        return {}
+
+    # ---- queue editing (upcoming items only; the current item is fixed) ----
+    def _qindex(self, req, key):
+        i = req.get(key)
+        if not isinstance(i, int) or isinstance(i, bool):
+            raise ApiError("%s must be an integer" % key)
+        if not 0 <= i < len(self.queue):
+            raise ApiError("%s out of range: %d" % (key, i))
+        return i
+
+    def _sync_orig(self, removed=()):
+        if not self.shuffle:
+            self.orig = list(self.queue)
+            return
+        for sid in removed:
+            if sid in self.orig:
+                self.orig.remove(sid)
+
+    def cmd_removeFromQueue(self, req):
+        i = self._qindex(req, "index")
+        if i == self.pos:
+            raise ApiError("cannot remove the current item")
+        sid = self.queue.pop(i)
+        if i < self.pos:
+            self.pos -= 1
+        self._sync_orig([sid])
+        self.emit_queue()
+        return {}
+
+    def cmd_moveInQueue(self, req):
+        a, b = self._qindex(req, "from"), self._qindex(req, "to")
+        if self.pos in (a, b):
+            raise ApiError("cannot move the current item")
+        if a < self.pos or b < self.pos:
+            raise ApiError("only upcoming items can be moved")
+        self.queue.insert(b, self.queue.pop(a))
+        self._sync_orig()
+        self.emit_queue()
+        return {}
+
+    def cmd_clearQueue(self, req):
+        removed = self.queue[self.pos + 1:]
+        del self.queue[self.pos + 1:]
+        self._sync_orig(removed)
+        self.emit_queue()
+        return {}
+
+    def cmd_startStation(self, req):
+        kind = req.get("kind")
+        v = req.get("ids")
+        if isinstance(v, list) and v:
+            sid = str(v[0])
+        elif isinstance(req.get("itemId"), str) and req["itemId"]:
+            sid = req["itemId"]
+        else:
+            raise ApiError("ids must be a non-empty array")
+        lib = self.lib
+        if kind == "song":
+            seed = self.resolve(sid)
+            rid = "ra." + seed
+        elif kind == "artist":
+            if sid not in lib.artists:
+                raise ApiError("artist not found: %s" % sid)
+            rid = "ra." + sid
+        elif kind in ("album", "playlist"):
+            if kind == "album":
+                aid = sid[2:] if sid.startswith("l.") else sid
+                if aid not in lib.albums:
+                    raise ApiError("album not found: %s" % sid)
+                tracks = lib.album_tracks[aid]
+            else:
+                pl = lib.library_playlists.get(sid) or lib.catalog_playlists.get(sid)
+                if pl is None:
+                    raise ApiError("playlist not found: %s" % sid)
+                tracks = pl["tracks"]
+            if not tracks:
+                raise ApiError("no songs to seed a station from")
+            genres = sorted({g for t in tracks for g in lib.songs[t]["genres"]})
+            q = self.similar_songs(genres, 10)
+            rid = None
+        else:
+            raise ApiError("kind must be song, artist, album or playlist")
+        if rid is not None:
+            q = self.station_queue(rid)
+            lib.played("stations", rid)
+        self.orig = list(q)
+        self.queue = q
+        self.go(0)
         return {}
 
     def cmd_getQueue(self, req):

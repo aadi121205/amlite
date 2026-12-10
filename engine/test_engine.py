@@ -754,6 +754,333 @@ def test_mock_browse_api():
         e.kill()
 
 
+def test_mock_queue_edit():
+    """removeFromQueue / moveInQueue / clearQueue: upcoming items only, `queue` event after each."""
+    e = mock_engine()
+    try:
+        alb = alb_id(e)
+        e.ok("setQueue", kind="album", ids=[alb], startIndex=2, shuffle=False)
+        q = e.ok("getQueue")
+        ids = [x["id"] for x in q["items"]]
+        check(q["position"] == 2 and len(ids) >= 6, "queue %r" % q)
+        cur = ids[2]
+        # remove an upcoming item
+        m = e.mark()
+        check(e.ok("removeFromQueue", index=4) == {}, "removeFromQueue data")
+        ev = e.wait_event("queue", since=m)
+        check(ev == {"event": "queue", "position": 2, "length": len(ids) - 1}, "queue event after remove: %r" % ev)
+        exp = ids[:4] + ids[5:]
+        check([x["id"] for x in e.ok("getQueue")["items"]] == exp, "item removed")
+        # remove a played item: the position follows the current item
+        m = e.mark()
+        e.ok("removeFromQueue", index=0)
+        check(e.wait_event("queue", since=m)["position"] == 1, "position after removing a played item")
+        exp = exp[1:]
+        q = e.ok("getQueue")
+        check([x["id"] for x in q["items"]] == exp and q["items"][q["position"]]["id"] == cur, "current kept")
+        for bad in ({"index": 1}, {"index": 99}, {"index": -1}, {"index": "2"}, {}):
+            r = e.request("removeFromQueue", **bad)
+            check(not r["ok"], "removeFromQueue %r must fail" % bad)
+        # move: last upcoming item to right after the current one
+        last = len(exp) - 1
+        m = e.mark()
+        check(e.ok("moveInQueue", **{"from": last, "to": 2}) == {}, "moveInQueue data")
+        e.wait_event("queue", since=m)
+        exp = exp[:2] + [exp[last]] + exp[2:last]
+        check([x["id"] for x in e.ok("getQueue")["items"]] == exp, "moved: %r" % exp)
+        e.ok("moveInQueue", **{"from": 2, "to": 3})
+        exp[2], exp[3] = exp[3], exp[2]
+        check([x["id"] for x in e.ok("getQueue")["items"]] == exp, "moved down")
+        for bad in ({"from": 1, "to": 3}, {"from": 3, "to": 1}, {"from": 0, "to": 3}, {"from": 3, "to": 0},
+                    {"from": 3, "to": 99}, {"from": 3}, {"from": True, "to": 3}):
+            check(not e.request("moveInQueue", **bad)["ok"], "moveInQueue %r must fail" % bad)
+        # next follows the new order
+        m = e.mark()
+        e.ok("next")
+        check(e.wait_event("item", since=m)["item"]["id"] == exp[2], "next follows the edited order")
+        # clearQueue keeps the current item (and what was played)
+        m = e.mark()
+        check(e.ok("clearQueue") == {}, "clearQueue data")
+        ev = e.wait_event("queue", since=m)
+        check(ev["position"] == 2 and ev["length"] == 3, "queue event after clear: %r" % ev)
+        check([x["id"] for x in e.ok("getQueue")["items"]] == exp[:3], "cleared upcoming")
+        e.ok("clearQueue")  # nothing left to clear: still ok
+        # unshuffle after editing a shuffled queue keeps the edit
+        e.ok("setQueue", kind="album", ids=[alb], shuffle=True)
+        q = e.ok("getQueue")
+        gone = q["items"][1]["id"]
+        e.ok("removeFromQueue", index=1)
+        e.ok("setShuffle", on=False)
+        q2 = [x["id"] for x in e.ok("getQueue")["items"]]
+        check(gone not in q2 and len(q2) == len(q["items"]) - 1, "removed item stays removed after unshuffle")
+        e.ok("setShuffle", on=False)
+        e.finish()
+    finally:
+        e.kill()
+
+
+def test_mock_station_and_resume():
+    """startStation for every kind, setQueue startTime / paused (session resume)."""
+    e = mock_engine()
+    try:
+        song = e.ok("api", path="/v1/catalog/us/search", params={"term": "a", "types": "songs", "limit": 1})
+        song = song["results"]["songs"]["data"][0]
+        sid = song["id"]
+        art = song["relationships"]["artists"]["data"][0]["id"]
+        for kind, sid_ in (("song", sid), ("song", "i." + sid), ("artist", art), ("album", alb_id(e)),
+                           ("album", e.ok("api", path="/v1/me/library/albums")["data"][0]["id"]),
+                           ("playlist", "pl.mock0000000002"), ("playlist", "p.Mock0001")):
+            m = e.mark()
+            check(e.ok("startStation", kind=kind, ids=[sid_]) == {}, "startStation %s data" % kind)
+            e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+            q = e.ok("getQueue")
+            check(q["position"] == 0 and len(q["items"]) == 10, "station queue for %s: %d" % (kind, len(q["items"])))
+            if kind == "song":
+                check(q["items"][0]["id"] == sid, "song station starts with the seed")
+            if kind == "artist":
+                check(q["items"][0]["artistId"] == art, "artist station starts with the artist")
+        e.ok("startStation", kind="song", itemId=sid)
+        for bad in ({"kind": "song"}, {"kind": "song", "ids": ["nope"]}, {"kind": "genre", "ids": [sid]},
+                    {"kind": "artist", "ids": ["0"]}, {"kind": "album", "ids": ["0"]},
+                    {"kind": "playlist", "ids": ["pl.nope"]}):
+            check(not e.request("startStation", **bad)["ok"], "startStation %r must fail" % bad)
+        rec = e.ok("api", path="/v1/me/recent/played")["data"]
+        check(rec[0]["type"] == "stations" and rec[0]["id"] == "ra." + sid, "station in recently played: %r"
+              % [(x["type"], x["id"]) for x in rec[:3]])
+
+        # resume: prepared, paused, at startTime
+        alb = alb_id(e)
+        m = e.mark()
+        check(e.ok("setQueue", kind="album", ids=[alb], startIndex=1, startTime=30.5, paused=True) == {}, "paused data")
+        e.drain(0.6)
+        it = e.wait_event("item", since=m)["item"]
+        tm = e.evs("time", m)
+        check(tm and all(abs(x["position"] - 30.5) < 0.01 for x in tm), "time held at startTime: %r" % tm)
+        sts = [x["state"] for x in e.evs("state", m)]
+        check(sts and sts[-1] == "paused" and "playing" not in sts, "prepared state: %r" % sts)
+        q = e.ok("getQueue")
+        check(q["position"] == 1 and q["items"][1]["id"] == it["id"], "prepared queue position")
+        m = e.mark()
+        e.ok("seek", position=40)
+        check(abs(e.wait_event("time", since=m)["position"] - 40) < 0.01, "seek while prepared")
+        m = e.mark()
+        e.ok("play")
+        e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+        e.drain(0.6)
+        tms = e.evs("time", m)
+        check(tms and 40 <= tms[-1]["position"] < 42, "plays on from the start time: %r" % tms[-1:])
+        check(not e.evs("item", m), "no item change on play")
+        # startTime without paused: plays from there
+        m = e.mark()
+        e.ok("setQueue", kind="album", ids=[alb], startTime=12)
+        e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+        check(e.wait_event("time", since=m)["position"] >= 12, "startTime applied")
+        for bad in ({"startTime": -1}, {"startTime": "5"}, {"startTime": True}):
+            check(not e.request("setQueue", kind="album", ids=[alb], **bad)["ok"], "setQueue %r must fail" % bad)
+        e.finish()
+    finally:
+        e.kill()
+
+
+def test_mock_artist_api():
+    """Artist page: views=… on the artist, /view/<name>, include, editorialNotes."""
+    e = mock_engine()
+    try:
+        sf = "{{storefrontId}}"
+        arid = "1600000004"
+        d = e.ok("api", path="/v1/catalog/%s/artists/%s" % (sf, arid),
+                 params={"views": "top-songs,full-albums,singles,similar-artists,latest-release",
+                         "include": "albums,station", "limit[views]": 20})
+        a = d["data"][0]
+        at = a["attributes"]
+        check(at["name"] == "Night Arcade" and at["genreNames"] and "{w}x{h}" in at["artwork"]["url"], "artist attrs")
+        check(at["editorialNotes"]["short"], "artist editorialNotes.short")
+        views = a["views"]
+        check(set(views) == {"top-songs", "full-albums", "singles", "similar-artists", "latest-release"}, "views")
+        for name, title in (("top-songs", "Top Songs"), ("full-albums", "Albums"), ("singles", "Singles & EPs"),
+                            ("similar-artists", "Similar Artists"), ("latest-release", "Latest Release")):
+            v = views[name]
+            check(v["attributes"]["title"] == title and v["data"], "view %s: %r" % (name, v.get("attributes")))
+            check(v["href"] == "/v1/catalog/us/artists/%s/view/%s" % (arid, name), "view href %s" % name)
+        check(all(x["type"] == "songs" and x["attributes"]["artistName"] == "Night Arcade"
+                  for x in views["top-songs"]["data"]), "top songs by the artist")
+        check(all(not x["attributes"]["isSingle"] for x in views["full-albums"]["data"]), "full albums")
+        check(all(x["attributes"]["isSingle"] for x in views["singles"]["data"]), "singles")
+        check(len(views["latest-release"]["data"]) == 1, "one latest release")
+        latest = views["latest-release"]["data"][0]["attributes"]["releaseDate"]
+        allrel = [x["attributes"]["releaseDate"] for x in views["full-albums"]["data"] + views["singles"]["data"]]
+        check(latest == max(allrel), "latest release is the newest")
+        check(all(x["type"] == "artists" and x["id"] != arid for x in views["similar-artists"]["data"]), "similar")
+        alb_rel = a["relationships"]["albums"]["data"]
+        check(alb_rel and "attributes" in alb_rel[0], "include=albums gives full resources")
+        st = a["relationships"]["station"]["data"][0]
+        check(st["id"] == "ra." + arid and st["type"] == "stations", "include=station")
+        m = e.mark()
+        e.ok("setQueue", kind="station", ids=[st["id"]])
+        e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+        # the separate view endpoints (top-songs kept working)
+        for name in ("top-songs", "full-albums", "singles", "similar-artists", "latest-release"):
+            v = e.ok("api", path="/v1/catalog/%s/artists/%s/view/%s" % (sf, arid, name))
+            check(v["data"] and v["attributes"]["title"] and v["href"].endswith("/view/" + name), "view path %s" % name)
+        top = e.ok("api", path="/v1/catalog/us/artists/%s/view/top-songs" % arid, params={"limit": 2})
+        check(len(top["data"]) == 2 and "next" in top, "view paging")
+        check(not e.request("api", path="/v1/catalog/us/artists/%s/view/bogus" % arid)["ok"], "unknown view 404")
+        check(not e.request("api", path="/v1/catalog/us/artists/%s" % arid, params={"views": "bogus"})["ok"],
+              "unknown views= 400")
+        plain = e.ok("api", path="/v1/catalog/us/artists/%s" % arid)["data"][0]
+        check("views" not in plain, "no views unless asked")
+        e.finish()
+    finally:
+        e.kill()
+
+
+def test_mock_library_writes_ratings():
+    """POST /v1/me/library, playlist create / add tracks, ratings GET/PUT/DELETE, method/body checks."""
+    e = mock_engine()
+    try:
+        owned = {x["attributes"]["playParams"]["catalogId"]
+                 for x in e.ok("api", path="/v1/me/library/songs", params={"limit": 100})["data"]}
+        owned |= {x["attributes"]["playParams"]["catalogId"]
+                  for x in e.ok("api", path="/v1/me/library/songs", params={"limit": 100, "offset": 100})["data"]}
+        allsongs = e.ok("api", path="/v1/catalog/us/charts", params={"types": "songs", "limit": 200})
+        allsongs = [x["id"] for x in allsongs["results"]["songs"][0]["data"]]
+        new = [x for x in allsongs if x not in owned][:2]
+        check(len(new) == 2, "need songs outside the library")
+        r = e.ok("api", method="POST", path="/v1/me/library", params={"ids[songs]": ",".join(new)})
+        check(r == {}, "library add -> {} (202): %r" % r)
+        lib = e.ok("api", path="/v1/me/library/songs", params={"limit": 100})
+        lib = lib["data"] + e.ok("api", path="/v1/me/library/songs", params={"limit": 100, "offset": 100})["data"]
+        check({"i." + x for x in new} <= {x["id"] for x in lib}, "added songs listed")
+        alb = alb_id(e)
+        e.ok("api", method="POST", path="/v1/me/library", params={"ids[albums]": alb})
+        check("l." + alb in {x["id"] for x in e.ok("api", path="/v1/me/library/albums", params={"limit": 100})["data"]},
+              "added album listed")
+        ra = e.ok("api", path="/v1/me/library/recently-added")["data"]
+        check(ra[0]["id"] == "l." + alb, "recently added starts with the album: %r" % ra[0]["id"])
+        e.ok("api", method="POST", path="/v1/me/library", params={"ids[playlists]": "pl.mock0000000003"})
+        lp = e.ok("api", path="/v1/me/library/playlists")["data"]
+        check(any(x["attributes"]["name"] == "Chill Electronic" and x["attributes"]["hasCatalog"] for x in lp),
+              "added playlist listed")
+        for bad in ({}, {"ids[songs]": "nope"}):
+            check(not e.request("api", method="POST", path="/v1/me/library", params=bad)["ok"], "bad add %r" % bad)
+        # create a playlist, add tracks
+        body = {"attributes": {"name": "Road Trip", "description": "for the car"},
+                "relationships": {"tracks": {"data": [{"id": new[0], "type": "songs"}]}}}
+        c = e.ok("api", method="POST", path="/v1/me/library/playlists", body=body)
+        pl = c["data"][0]
+        check(pl["type"] == "library-playlists" and pl["id"].startswith("p.") and pl["attributes"]["name"] == "Road Trip",
+              "created playlist: %r" % pl)
+        check(pl["attributes"]["description"]["standard"] == "for the car", "description")
+        r = e.ok("api", method="POST", path="/v1/me/library/playlists/%s/tracks" % pl["id"],
+                 body={"data": [{"id": new[1], "type": "songs"}, {"id": "i." + new[0], "type": "library-songs"}]})
+        check(r == {}, "add tracks -> {} (204)")
+        tr = e.ok("api", path="/v1/me/library/playlists/%s/tracks" % pl["id"])["data"]
+        check([x["id"] for x in tr] == ["i." + new[0], "i." + new[1], "i." + new[0]], "playlist tracks: %r" % tr)
+        check(pl["id"] in {x["id"] for x in e.ok("api", path="/v1/me/library/playlists")["data"]}, "listed")
+        m = e.mark()
+        e.ok("setQueue", kind="playlist", ids=[pl["id"]])
+        e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+        for path, b in (("/v1/me/library/playlists", {"attributes": {}}),
+                        ("/v1/me/library/playlists/p.nope/tracks", {"data": [{"id": new[0], "type": "songs"}]}),
+                        ("/v1/me/library/playlists/%s/tracks" % pl["id"], {"data": "x"})):
+            check(not e.request("api", method="POST", path=path, body=b)["ok"], "bad POST %s" % path)
+        # ratings
+        for ty, rid in (("songs", new[0]), ("albums", alb), ("playlists", "pl.mock0000000001"),
+                        ("library-songs", "i." + new[0])):
+            path = "/v1/me/ratings/%s/%s" % (ty, rid)
+            r = e.request("api", path=path)
+            check(not r["ok"] and "404" in r["error"], "unrated -> 404: %r" % r)
+            put = e.ok("api", method="PUT", path=path, body={"type": "rating", "attributes": {"value": 1}})
+            check(put["data"][0]["attributes"]["value"] == 1 and put["data"][0]["type"] == "ratings", "PUT rating")
+            check(e.ok("api", path=path)["data"][0]["attributes"]["value"] == 1, "GET love")
+            e.ok("api", method="PUT", path=path, body={"type": "rating", "attributes": {"value": -1}})
+            check(e.ok("api", path=path)["data"][0]["attributes"]["value"] == -1, "GET dislike")
+            check(e.ok("api", method="DELETE", path=path) == {}, "DELETE -> {}")
+            check(not e.request("api", path=path)["ok"], "deleted rating -> 404")
+        for b in ({"type": "rating", "attributes": {"value": 2}}, {"attributes": {"value": 1}}, None):
+            check(not e.request("api", method="PUT", path="/v1/me/ratings/songs/%s" % new[0], body=b)["ok"],
+                  "bad rating body %r" % b)
+        check(not e.request("api", method="PUT", path="/v1/me/ratings/songs/nope",
+                            body={"type": "rating", "attributes": {"value": 1}})["ok"], "rate unknown song")
+        check(not e.request("api", method="PATCH", path="/v1/me/library")["ok"], "bad method")
+        check(not e.request("api", method="POST", path="/v1/me/library/playlists", body=[1])["ok"], "array body")
+        check(not e.request("api", method="POST", path="/v1/catalog/us/songs")["ok"], "POST to catalog")
+        check(e.ok("api", method="GET", path="/v1/catalog/us/songs/%s" % new[0])["data"], "explicit GET")
+        e.finish()
+    finally:
+        e.kill()
+    u = Engine(["--mock", "--unauthorized"])
+    try:
+        u.wait_event("ready")
+        r = u.request("api", method="PUT", path="/v1/me/ratings/songs/1800000001",
+                      body={"type": "rating", "attributes": {"value": 1}})
+        check(not r["ok"] and "401" in r["error"], "ratings need auth")
+        u.finish()
+    finally:
+        u.kill()
+
+
+def test_mock_search_radio_foryou():
+    """Search with=topResults, suggestions, radio stations/genres, recent/played, recommendations."""
+    e = mock_engine()
+    try:
+        sf = "{{storefrontId}}"
+        d = e.ok("api", path="/v1/catalog/%s/search" % sf,
+                 params={"term": "night", "types": "songs,albums,artists,playlists", "with": "topResults"})
+        top = d["results"]["top"]["data"]
+        check(top and top[0]["type"] == "artists" and top[0]["attributes"]["name"] == "Night Arcade",
+              "top results start with the artist: %r" % [x["type"] for x in top])
+        check(len({x["type"] for x in top}) >= 2, "top results are mixed")
+        check(d["meta"]["results"]["order"][0] == "top", "order has top first")
+        check("top" not in e.ok("api", path="/v1/catalog/us/search", params={"term": "night"})["results"],
+              "no top without with=topResults")
+        sg = e.ok("api", path="/v1/catalog/%s/search/suggestions" % sf,
+                  params={"term": "ni", "kinds": "terms,topResults", "types": "songs,artists,albums"})
+        sug = sg["results"]["suggestions"]
+        terms = [x for x in sug if x["kind"] == "terms"]
+        tops = [x for x in sug if x["kind"] == "topResults"]
+        check(terms and all("ni" in x["searchTerm"] and x["displayTerm"] for x in terms), "term suggestions %r" % terms)
+        check(tops and all(x["content"]["type"] in ("songs", "artists", "albums") for x in tops), "top suggestions")
+        only = e.ok("api", path="/v1/catalog/us/search/suggestions", params={"term": "ni", "kinds": "terms"})
+        check(all(x["kind"] == "terms" for x in only["results"]["suggestions"]), "kinds=terms only")
+        check(not e.request("api", path="/v1/catalog/us/search/suggestions", params={})["ok"], "suggestions w/o term")
+
+        live = e.ok("api", path="/v1/catalog/%s/stations" % sf, params={"filter[featured]": "apple-music-live-radio"})
+        check(2 <= len(live["data"]) <= 3 and all(x["attributes"]["isLive"] for x in live["data"]), "live radio")
+        for x in live["data"]:
+            a = x["attributes"]
+            check(x["id"].startswith("ra.") and a["name"] and "{w}x{h}" in a["artwork"]["url"]
+                  and a["editorialNotes"]["short"], "live station shape %r" % x["id"])
+        mine = e.ok("api", path="/v1/catalog/us/stations", params={"filter[identity]": "personal"})["data"]
+        check(len(mine) == 1 and mine[0]["id"].startswith("ra."), "personal station")
+        gs = e.ok("api", path="/v1/catalog/%s/station-genres" % sf)["data"]
+        check(len(gs) >= 3 and all(x["type"] == "station-genres" and x["attributes"]["name"] for x in gs), "genres")
+        gst = e.ok("api", path="/v1/catalog/us/station-genres/%s/stations" % gs[0]["id"])["data"]
+        check(len(gst) >= 2 and all(x["type"] == "stations" for x in gst), "genre stations")
+        check(e.ok("api", path="/v1/catalog/us/stations/%s" % gst[0]["id"])["data"][0]["id"] == gst[0]["id"], "station")
+        check(not e.request("api", path="/v1/catalog/us/station-genres/0/stations")["ok"], "unknown station genre")
+        check(not e.request("api", path="/v1/catalog/us/stations")["ok"], "stations needs a filter")
+        for st in (live["data"][0], mine[0], gst[0]):
+            m = e.mark()
+            e.ok("setQueue", kind="station", ids=[st["id"]])
+            e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+            check(len(e.ok("getQueue")["items"]) == 10, "station %s queue" % st["id"])
+
+        rp = e.ok("api", path="/v1/me/recent/played")
+        check(rp["data"][0]["id"] == gst[0]["id"], "recently played: last station first")
+        check({x["type"] for x in rp["data"]} >= {"albums", "playlists", "stations"}, "recent containers mixed")
+        recs = e.ok("api", path="/v1/me/recommendations")["data"]
+        titles = [x["attributes"]["title"]["stringForDisplay"] for x in recs]
+        check(titles[0] == "Made for You" and len(recs) >= 4, "recommendation rows: %r" % titles)
+        mfy = recs[0]["relationships"]["contents"]["data"]
+        check(len(mfy) >= 4 and all(x["attributes"]["playlistType"] == "personal-mix" for x in mfy), "personal mixes")
+        for r in recs:
+            check(r["relationships"]["contents"]["data"], "row %r empty" % r["attributes"]["title"])
+        e.finish()
+    finally:
+        e.kill()
+
+
 def test_mock_eof_exits():
     e = mock_engine()
     try:
@@ -815,7 +1142,10 @@ def test_real_no_token():
 # and volume handled the way MusicKit v3 does it (music.volume reads/writes the <audio>
 # element, element `volumechange` -> playbackVolumeDidChange, the user's volume is
 # re-applied to the player when an item starts). Lets the real page JS (crossfade) run
-# in QtWebEngine without a token, network or DRM.
+# in QtWebEngine without a token, network or DRM. The queue mirrors the v3 Queue internals
+# the engine relies on (_queueItems of {item, isAutoplay}, _itemIDs, _position,
+# spliceQueueItems, _mediaItemPlayback.playOptions, setQueue({startPlaying, startWith}),
+# play() starting queue.position, setStationQueue, services.itemLoader.createAutoplayStation).
 STUB_MUSICKIT = r"""
 (function () {
   const L = {};
@@ -825,7 +1155,25 @@ STUB_MUSICKIT = r"""
   const inst = {
     isAuthorized: false, storefrontId: 'us', bitrate: 256, repeatMode: 0, shuffleMode: 0, autoplayEnabled: false,
     playbackState: 0, currentPlaybackTime: 0, currentPlaybackDuration: 0, nowPlayingItem: null,
-    queue: {items: [], position: -1, get length() { return this.items.length; }},
+    queue: {
+      _queueItems: [], _itemIDs: [], _position: -1,
+      get items() { return this._queueItems.map((q) => q.item); },
+      get length() { return this._queueItems.length; },
+      get position() { return this._position; },
+      set position(v) { this._position = v; inst._emit('queuePositionDidChange'); },
+      item(i) { const q = this._queueItems[i]; return q && q.item; },
+      get nextPlayableItem() { return this.item(this._position + 1); },
+      spliceQueueItems(start, n, add) {
+        add = add || [];
+        const removed = this._queueItems.splice(start, n, ...add);
+        this._itemIDs.splice(start, n, ...add.map((q) => q.item.id));
+        inst._emit('queueItemsDidChange');
+        return removed;
+      },
+      _set(items) { this._queueItems = items.map((it) => ({item: it, isAutoplay: false})); this._itemIDs = items.map((it) => it.id); },
+    },
+    _mediaItemPlayback: {playOptions: new Map()},
+    calls: [],
     playerVolume: 1,
     get isPlaying() { return this.playbackState === PS.playing; },
     get volume() { return audio.volume; },
@@ -834,34 +1182,73 @@ STUB_MUSICKIT = r"""
     _emit(n, e) { for (const f of L[n] || []) f(e || {}); },
     _state(s) { this.playbackState = s; this._emit('playbackStateDidChange', {state: s}); },
     _go(i) {
-      this.queue.position = i;
+      this.queue._position = i;
       this.nowPlayingItem = this.queue.items[i];
-      this.currentPlaybackTime = 0; this.currentPlaybackDuration = DUR;
+      const po = this._mediaItemPlayback.playOptions.get(this.nowPlayingItem.id);
+      this._mediaItemPlayback.playOptions.delete(this.nowPlayingItem.id);
+      this.currentPlaybackTime = (po && po.startTime) || 0; this.currentPlaybackDuration = DUR;
       audio.volume = this.playerVolume;  // like MusicKit's Object.assign(player, playerState)
       this._emit('nowPlayingItemDidChange'); this._emit('queuePositionDidChange');
       this._state(PS.loading);
       audio.play().catch(() => {});      // no src: rejects, but goes through the page's play hook
-      setTimeout(() => this._state(PS.playing), 100);
+      const it = this.nowPlayingItem;
+      setTimeout(() => { if (this.nowPlayingItem === it) this._state(PS.playing); }, 100);
     },
+    _song(id) {
+      return {id: id, type: 'songs', playbackDuration: DUR * 1000,
+              attributes: {name: 'Song ' + id, artistName: 'Stub', albumName: 'Stub Album', durationInMillis: DUR * 1000,
+                           playParams: {id: id, kind: 'song'}}};
+    },
+    async setStationQueue(o) {
+      this.calls.push({setStationQueue: o});
+      return this.setQueue({songs: ['st1', 'st2', 'st3'], startPlaying: o.startPlaying});
+    },
+    services: {itemLoader: {createAutoplayStation: async (descs, opts) => {
+      inst.calls.push({createAutoplayStation: descs, opts: opts});
+      return {station: {id: 'ra.seeded', type: 'stations', attributes: {name: 'Seeded'}}};
+    }}},
     async setQueue(o) {
-      this.queue.items = (o.songs || [o.song]).map((id) => id.startsWith('i.')
+      if (o.item || o.station) {
+        this.calls.push({setQueue: o.item ? {item: o.item.id} : {station: o.station}});
+        o = {songs: ['st1', 'st2', 'st3'], startPlaying: o.startPlaying};
+      }
+      this.calls.push({setQueueOpts: {startWith: o.startWith, startPlaying: o.startPlaying, startTime: o.startTime}});
+      if (this.nowPlayingItem) {  // like replaceQueue: stop the current item
+        this.nowPlayingItem = null; this._state(PS.stopped); this._emit('nowPlayingItemDidChange');
+      }
+      this.queue._set((o.songs || [o.song]).map((id) => id.startsWith('i.')
         ? {id: id, type: 'library-songs', relationships: {albums: {data: [{id: 'l.9', type: 'library-albums'}]}},
            attributes: {name: 'Lib ' + id, artistName: 'Stub', albumName: 'Stub Album', durationInMillis: DUR * 1000,
                         playParams: {id: id, kind: 'song', isLibrary: true, catalogId: id.slice(2)}}}
-        : {id: id, type: 'songs',
-           attributes: {name: 'Song ' + id, artistName: 'Stub', albumName: 'Stub Album', durationInMillis: DUR * 1000,
-                        playParams: {id: id, kind: 'song'}}});
+        : this._song(id)));
+      this.queue._position = o.startWith === undefined ? -1 : o.startWith;
       this._emit('queueItemsDidChange');
-      this._go(o.startWith || 0);
+      if (o.startPlaying) await this.play();
     },
-    async play() { if (this.nowPlayingItem) this._state(PS.playing); },
+    async play() {
+      if (this.nowPlayingItem) this._state(PS.playing);
+      else if (this.queue.length) this._go(Math.max(0, this.queue.position));
+    },
     async pause() { this._state(PS.paused); },
     async stop() { this._state(PS.stopped); },
     async seekToTime(t) { this.currentPlaybackTime = t; this._emit('playbackTimeDidChange'); },
     async skipToNextItem() { if (this.queue.position + 1 < this.queue.items.length) this._go(this.queue.position + 1); },
+    async changeToMediaAtIndex(i) { this._go(i); },
     async skipToPreviousItem() {},
-    api: {music: async (path, opts) => {
+    api: {music: async function (path, opts) {
       if (path === '/stub/volume') return {data: {element: audio.volume, music: inst.volume}};
+      if (path === '/stub/echo') return {data: {params: opts, fetchOptions: arguments[2] || null}};
+      if (path === '/stub/empty') return {request: {}, response: {status: 204}, data: undefined};
+      if (path === '/stub/404') {
+        const err = new Error(''); err.errorCode = 'NOT_FOUND'; err.description = '';
+        err.data = {status: 404}; throw err;
+      }
+      if (path === '/stub/calls') return {data: {calls: inst.calls, playOptions: Array.from(inst._mediaItemPlayback.playOptions)}};
+      if (path === '/v1/catalog/us/artists/AR1') return {data: {data: [{id: 'AR1', type: 'artists',
+        relationships: {station: {data: [{id: 'ra.AR1', type: 'stations'}]}}}]}};
+      if (path === '/v1/catalog/us/albums/AL1/tracks' || path === '/v1/me/library/playlists/p.X/tracks')
+        return {data: {data: Array.from({length: 12}, (_, k) => ({id: 'T' + k,
+          type: path.includes('library') ? 'library-songs' : 'songs'})).concat([{id: 'MV', type: 'music-videos'}])}};
       if (path === '/v1/catalog/us/songs') {
         await new Promise((r) => setTimeout(r, 300));  // arrives after the item event
         return {data: {data: String(opts.ids).split(',').map((c) => ({id: c, type: 'songs',
@@ -964,6 +1351,222 @@ def test_real_crossfade_stub():
             e.finish(timeout=20)
         finally:
             e.kill()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def stub_engine(tmp, crossfade=0):
+    env = sandbox_env(tmp, '[apple]\ndeveloper_token = "%s"\nallow_web_token = false\n'
+                           '[playback]\ncrossfade = %s\n' % (DUMMY_JWT, crossfade))
+    env["AMLITE_MUSICKIT_URL"] = "data:text/javascript;base64," + base64.b64encode(
+        STUB_MUSICKIT.encode()).decode()
+    e = Engine([], env=env)
+    e.wait_event("ready", timeout=60)
+    return e
+
+
+def test_real_queue_stub():
+    """Real page JS against the stub MusicKit: api method/body, queue editing through
+    Queue.spliceQueueItems, startStation, setQueue startTime / paused."""
+    tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
+    try:
+        e = stub_engine(tmp)
+        try:
+            calls = lambda: e.ok("api", path="/stub/calls")
+            # api: GET stays a plain call, POST/PUT/DELETE pass fetchOptions; empty body -> {}
+            r = e.ok("api", path="/stub/echo", params={"a": "1"})
+            check(r["params"] == {"a": "1"} and r["fetchOptions"] == {}, "GET without fetchOptions: %r" % r)
+            r = e.ok("api", path="/stub/echo", method="put", params={}, body={"type": "rating", "attributes": {"value": 1}})
+            fo = r["fetchOptions"]["fetchOptions"]
+            check(fo["method"] == "PUT" and json.loads(fo["body"]) == {"type": "rating", "attributes": {"value": 1}}
+                  and fo["headers"]["Content-Type"] == "application/json", "PUT fetchOptions: %r" % fo)
+            r = e.ok("api", path="/stub/echo", method="DELETE", body=None)
+            check(r["fetchOptions"]["fetchOptions"] == {"method": "DELETE"}, "DELETE without body: %r" % r)
+            check(e.ok("api", path="/stub/empty", method="POST") == {}, "empty response -> {}")
+            r = e.request("api", path="/stub/404")
+            check(not r["ok"] and "404" in r["error"], "HTTP status in errors: %r" % r)
+            check(not e.request("api", path="/stub/echo", method="PATCH")["ok"], "bad method")
+            check(not e.request("api", path="/stub/echo", method="POST", body=[1])["ok"], "array body")
+
+            # queue editing
+            m = e.mark()
+            e.ok("setQueue", kind="songs", ids=["a", "b", "c", "d", "e", "f"], startIndex=2)
+            e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+            ids = lambda: [x["id"] for x in e.ok("getQueue")["items"]]
+            m = e.mark()
+            check(e.ok("removeFromQueue", index=4) == {}, "removeFromQueue")
+            check(e.wait_event("queue", lambda x: x["length"] == 5, since=m)["position"] == 2, "queue event")
+            check(ids() == ["a", "b", "c", "d", "f"], "removed: %r" % ids())
+            e.ok("removeFromQueue", index=0)
+            q = e.ok("getQueue")
+            check(q["position"] == 1 and q["items"][1]["id"] == "c", "position follows after removing a played item")
+            e.ok("moveInQueue", **{"from": 3, "to": 2})
+            check(ids() == ["b", "c", "f", "d"], "moved: %r" % ids())
+            for cmd, f in (("removeFromQueue", {"index": 1}), ("removeFromQueue", {"index": 9}),
+                           ("moveInQueue", {"from": 0, "to": 3}), ("moveInQueue", {"from": 3, "to": 0}),
+                           ("moveInQueue", {"from": 1, "to": 2})):
+                check(not e.request(cmd, **f)["ok"], "%s %r must fail" % (cmd, f))
+            m = e.mark()
+            e.ok("next")
+            check(e.wait_event("item", lambda x: x["item"] is not None, since=m)["item"]["id"] == "f", "next follows the edit")
+            m = e.mark()
+            e.ok("clearQueue")
+            check(e.wait_event("queue", lambda x: x["length"] == 3, since=m)["position"] == 2, "cleared")
+            check(ids() == ["b", "c", "f"], "clearQueue keeps current: %r" % ids())
+
+            # stations
+            def last_calls(n):
+                return calls()["calls"][-n:]
+            m = e.mark()
+            e.ok("startStation", kind="song", ids=["s9"])
+            e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+            check({"setStationQueue": {"song": "s9", "startPlaying": True}} in last_calls(3), "song station: %r" % last_calls(3))
+            e.ok("startStation", kind="artist", ids=["AR1"])
+            check({"setQueue": {"station": "ra.AR1"}} in last_calls(3), "artist station via relationship: %r" % last_calls(3))
+            e.ok("startStation", kind="artist", ids=["AR2"])
+            check({"setStationQueue": {"artist": "AR2", "startPlaying": True}} in last_calls(3), "artist fallback")
+            e.ok("startStation", kind="album", ids=["AL1"])
+            c = last_calls(3)
+            seeds = [x for x in c if "createAutoplayStation" in x]
+            check(seeds and len(seeds[0]["createAutoplayStation"]) == 10
+                  and all(d["kind"] == "song" and d["id"].startswith("T") for d in seeds[0]["createAutoplayStation"]),
+                  "album station seeds: %r" % c)
+            check({"setQueue": {"item": "ra.seeded"}} in c, "seeded station queued")
+            e.ok("startStation", kind="playlist", ids=["p.X"])
+            check(any("createAutoplayStation" in x for x in last_calls(3)), "library playlist station")
+            check(not e.request("startStation", kind="genre", ids=["x"])["ok"], "bad kind")
+            check(not e.request("startStation", kind="song")["ok"], "missing ids")
+
+            # setQueue startTime: the start time goes to the item that will play (not startWith+1)
+            m = e.mark()
+            e.ok("setQueue", kind="songs", ids=["x1", "x2", "x3"], startIndex=1, startTime=3.5)
+            e.wait_event("item", lambda x: x["item"] and x["item"]["id"] == "x2", since=m)
+            tm = e.wait_event("time", lambda x: x["position"] > 0, since=m)
+            check(3.5 <= tm["position"] < 4.5, "started at startTime: %r" % tm)
+            e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+            opts = [x["setQueueOpts"] for x in calls()["calls"] if "setQueueOpts" in x][-1]
+            check(opts.get("startPlaying") is False and "startTime" not in opts, "MusicKit setQueue opts: %r" % opts)
+            # paused: prepared, item/queue/state/time reported, play starts at startTime
+            m = e.mark()
+            e.ok("setQueue", kind="songs", ids=["y1", "y2"], startTime=2, paused=True)
+            e.drain(0.5)
+            it = e.wait_event("item", lambda x: x["item"], since=m)["item"]
+            check(it["id"] == "y1", "prepared item: %r" % it)
+            sts = [x["state"] for x in e.evs("state", m)]
+            check(sts[-1] == "paused" and "playing" not in sts, "prepared state: %r" % sts)
+            check(e.evs("time", m)[-1]["position"] == 2, "prepared time")
+            check(e.ok("getQueue")["position"] == 0, "prepared queue position")
+            m = e.mark()
+            e.ok("seek", position=5)
+            check(e.wait_event("time", since=m)["position"] == 5, "seek while prepared")
+            check(calls()["playOptions"] == [["y1", {"startTime": 5}]], "playOptions: %r" % calls()["playOptions"])
+            m = e.mark()
+            e.ok("play")
+            e.wait_event("state", lambda x: x["state"] == "playing", since=m)
+            tm = e.wait_event("time", lambda x: x["position"] > 0, since=m)
+            check(5 <= tm["position"] < 6, "plays from the prepared time: %r" % tm)
+            e.ok("pause")
+            e.finish(timeout=20)
+        finally:
+            e.kill()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# Runs Apple's live musickit.js (configured with a dummy, unsigned developer token: no API
+# access, no playback) and drives the MusicKit v3 internals the engine's queue editing,
+# startTime and stations rely on, so a MusicKit update that breaks them is noticed.
+MUSICKIT_INTERNALS_PY = r'''import json, sys, os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import QUrl, QTimer
+from PySide6.QtWidgets import QApplication
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+
+JWT = sys.argv[1]
+app = QApplication([])
+prof = QWebEngineProfile()
+page = QWebEnginePage(prof)
+page.javaScriptConsoleMessage = lambda *a: None
+JS = r"""
+window.__out = null;
+document.addEventListener('musickitloaded', async () => {
+  const out = {version: MusicKit.version};
+  try {
+    const music = await MusicKit.configure({developerToken: TOKEN, app: {name: 't', build: '1'}, suppressErrorDialog: true});
+    out.configured = true;
+    out.hasSetStationQueue = typeof music.setStationQueue;
+    out.hasItemLoader = !!(music.services && music.services.itemLoader && typeof music.services.itemLoader.createAutoplayStation);
+    out.mipPlayOptions = !!(music._mediaItemPlayback && music._mediaItemPlayback.playOptions instanceof Map);
+    const pc = music.getPlaybackController ? music.getPlaybackController() : music._playbackController;
+    const q = music.queue || (pc && pc.queue);
+    out.queueClass = q && q.constructor && q.constructor.name;
+    out.methods = ['spliceQueueItems', 'splice', 'clearAfterCurrent', 'item'].map((m) => [m, typeof (q && q[m])]);
+    const mk = (id) => new MusicKit.MediaItem({id: id, type: 'songs', attributes: {name: id, durationInMillis: 1000,
+                                               playParams: {id: id, kind: 'song'}}});
+    const its = ['a', 'b', 'c', 'd', 'e', 'f'].map(mk);
+    out.playable = its[0].isPlayable;
+    let changes = 0, mods = [];
+    music.addEventListener('queueItemsDidChange', () => changes++);
+    q.splice(0, 0, its);
+    out.afterInsert = q.items.map((x) => x.id);
+    q.position = 2;
+    out.pos = q.position;
+    // removeFromQueue(4)
+    q.spliceQueueItems(4, 1, []);
+    out.afterRemove = q.items.map((x) => x.id);
+    // remove a played item, fix position like the engine
+    const pos = q.position; q.spliceQueueItems(0, 1, []); q._position = pos - 1;
+    out.afterRemovePlayed = [q.items.map((x) => x.id), q.position, q.currentItem && q.currentItem.id];
+    // moveInQueue(from 3 -> to 2)
+    const moved = q.spliceQueueItems(3, 1); q.spliceQueueItems(2, 0, moved);
+    out.afterMove = q.items.map((x) => x.id);
+    out.itemIDs = q._itemIDs.slice();
+    out.next = [q.nextPlayableItemIndex, q.nextPlayableItem && q.nextPlayableItem.id];
+    // clearQueue
+    const st = q.position + 1; q.spliceQueueItems(st, q.items.length - st);
+    out.afterClear = [q.items.map((x) => x.id), q.position];
+    out.queueItemsDidChange = changes;
+  } catch (e) { out.error = String(e && (e.stack || e.message) || e); }
+  window.__out = out;
+});
+const s = document.createElement('script'); s.src = 'https://js-cdn.music.apple.com/musickit/v3/musickit.js'; document.head.appendChild(s);
+""".replace("TOKEN", json.dumps(JWT))
+page.setHtml("<!DOCTYPE html><html><head><script>%s</script></head><body></body></html>" % JS, QUrl("https://amlite.localhost/"))
+n = [0]
+def poll():
+    n[0] += 1
+    def got(v):
+        if v or n[0] > 120:
+            print(v); app.quit()
+    page.runJavaScript("window.__out && JSON.stringify(window.__out)", 0, got)
+t = QTimer(); t.timeout.connect(poll); t.start(500)
+app.exec()
+'''
+
+
+def test_real_musickit_internals():
+    """Needs network (js-cdn.music.apple.com), like test_real_invalid_token."""
+    tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
+    try:
+        env = sandbox_env(tmp)
+        r = subprocess.run([sys.executable, "-I", "-c", MUSICKIT_INTERNALS_PY, DUMMY_JWT], env=env,
+                           capture_output=True, text=True, timeout=120)
+        line = (r.stdout.strip().splitlines() or [""])[-1]
+        try:
+            out = json.loads(line)
+        except ValueError:
+            raise Fail("no result (network?): %r / %s" % (line, r.stderr[-1500:]))
+        print("    MusicKit %s" % out.get("version"))
+        check(not out.get("error"), "error: %s" % out.get("error"))
+        check(out["hasSetStationQueue"] == "function" and out["hasItemLoader"], "setStationQueue / itemLoader")
+        check(out["mipPlayOptions"], "_mediaItemPlayback.playOptions Map")
+        check(dict(out["methods"])["spliceQueueItems"] == "function", "Queue.spliceQueueItems")
+        check(out["afterRemove"] == ["a", "b", "c", "d", "f"], "remove")
+        check(out["afterRemovePlayed"] == [["b", "c", "d", "f"], 1, "c"], "remove before current + _position")
+        check(out["afterMove"] == ["b", "c", "f", "d"] and out["itemIDs"] == out["afterMove"], "move keeps _itemIDs")
+        check(out["next"] == [2, "f"], "nextPlayableItem follows the edit: %r" % out["next"])
+        check(out["afterClear"] == [["b", "c"], 1], "clear after current")
+        check(out["queueItemsDidChange"] >= 5, "queueItemsDidChange published")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1129,8 +1732,11 @@ SCRATCH = os.environ.get("AMLITE_TEST_TMP") or None
 
 TESTS = [test_token_signing, test_web_token_extract, test_session_file, test_crossfade_config, test_mock_api,
          test_mock_auth, test_mock_playback, test_mock_auto_advance, test_mock_protocol_errors, test_mock_quality,
-         test_mock_crossfade_unit, test_mock_crossfade, test_mock_browse_api, test_mock_eof_exits,
-         test_real_no_token, test_real_crossfade_stub, test_real_invalid_token]
+         test_mock_crossfade_unit, test_mock_crossfade, test_mock_browse_api, test_mock_queue_edit,
+         test_mock_station_and_resume, test_mock_artist_api, test_mock_library_writes_ratings,
+         test_mock_search_radio_foryou, test_mock_eof_exits,
+         test_real_no_token, test_real_crossfade_stub, test_real_queue_stub, test_real_musickit_internals,
+         test_real_invalid_token]
 
 
 def main():

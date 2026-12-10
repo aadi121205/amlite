@@ -48,6 +48,16 @@ Adw.ApplicationWindow window {
                 "heading",
               ]
             };
+
+            [end]
+            Button queue_clear {
+              label: "Clear";
+              tooltip-text: "Remove every upcoming song";
+
+              styles [
+                "flat",
+              ]
+            }
           }
 
           content: ScrolledWindow queue_scroll {
@@ -183,6 +193,17 @@ Adw.ApplicationWindow window {
                   [prefix]
                   Image {
                     icon-name: "view-grid-symbolic";
+                  }
+                }
+
+                Adw.ActionRow {
+                  activatable: true;
+                  name: "radio";
+                  title: "Radio";
+
+                  [prefix]
+                  Image {
+                    icon-name: "network-wireless-symbolic";
                   }
                 }
 
@@ -457,6 +478,29 @@ Adw.ApplicationWindow window {
                                 "pill",
                               ]
                             }
+
+                            Button list_add {
+                              icon-name: "list-add-symbolic";
+                              tooltip-text: "Add to Library";
+                              visible: false;
+                              valign: center;
+
+                              styles [
+                                "circular",
+                              ]
+                            }
+
+                            ToggleButton list_love {
+                              label: "♥";
+                              tooltip-text: "Love";
+                              visible: false;
+                              valign: center;
+
+                              styles [
+                                "circular",
+                                "love-button",
+                              ]
+                            }
                           }
                         }
                       }
@@ -620,6 +664,15 @@ Adw.ApplicationWindow window {
                           "Data saver (64 kbps AAC)",
                         ]
                       };
+                    }
+                  }
+
+                  Adw.PreferencesGroup {
+                    title: "Appearance";
+
+                    Adw.SwitchRow set_artwork_accent {
+                      title: "Colour from artwork";
+                      subtitle: "Tint the app's accent colour with the playing song's album art";
                     }
                   }
 
@@ -847,6 +900,26 @@ Adw.ApplicationWindow window {
           hexpand: true;
           halign: end;
 
+          Button {
+            icon-name: "view-fullscreen-symbolic";
+            tooltip-text: "Now Playing (F11)";
+            action-name: "win.now-playing";
+
+            styles [
+              "flat",
+            ]
+          }
+
+          Button {
+            icon-name: "window-new-symbolic";
+            tooltip-text: "Mini player (Ctrl+Shift+M)";
+            action-name: "win.mini-player";
+
+            styles [
+              "flat",
+            ]
+          }
+
           ToggleButton lyrics_toggle {
             icon-name: "format-justify-center-symbolic";
             tooltip-text: "Lyrics";
@@ -906,6 +979,53 @@ menu app_menu {
     item {
       label: "Settings";
       action: "app.settings";
+    }
+
+    submenu {
+      label: "Sleep Timer";
+
+      section {
+        item {
+          label: "Off";
+          action: "app.sleep";
+          target: "off";
+        }
+
+        item {
+          label: "15 minutes";
+          action: "app.sleep";
+          target: "15";
+        }
+
+        item {
+          label: "30 minutes";
+          action: "app.sleep";
+          target: "30";
+        }
+
+        item {
+          label: "45 minutes";
+          action: "app.sleep";
+          target: "45";
+        }
+
+        item {
+          label: "1 hour";
+          action: "app.sleep";
+          target: "60";
+        }
+
+        item {
+          label: "End of current song";
+          action: "app.sleep";
+          target: "end";
+        }
+      }
+    }
+
+    item {
+      label: "Keyboard Shortcuts";
+      action: "app.shortcuts";
     }
 
     item {
