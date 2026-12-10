@@ -879,6 +879,10 @@ _BASE_FLAGS = [
     "--disable-renderer-backgrounding",
     "--disable-backgrounding-occluded-windows",
     "--disable-spell-checking",
+    # amlite has its own MPRIS player (org.mpris.MediaPlayer2.amlite). Without this,
+    # Chromium registers a second "chromium.instanceN" player for the engine's media
+    # session (no real duration, temp-file artwork) that confuses shell extensions.
+    "--disable-features=HardwareMediaKeyHandling,MediaSessionService",
 ]
 _LEAN_FLAGS = [
     # Renderer, network and audio services run as threads of this process instead of
