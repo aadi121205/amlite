@@ -107,6 +107,8 @@ pub struct App {
     pub history: RefCell<History>,
     integ: Integrations,
     pub mpris: RefCell<Option<amlite::mpris::Mpris>>,
+    /// Live lyric line → GNOME Dynamic Music Pill (`org.gnome.Shell.TrayLyric`).
+    tray: amlite::traylyric::TrayLyric,
 
     authorized: Cell<bool>,
     pub storefront: RefCell<String>,
@@ -268,6 +270,7 @@ impl App {
             history: RefCell::new(if mock { History::in_memory() } else { History::load() }),
             integ,
             mpris: RefCell::new(None),
+            tray: amlite::traylyric::TrayLyric::new(),
             authorized: Cell::new(false),
             storefront: RefCell::new(String::new()),
             current: RefCell::new(None),
@@ -480,22 +483,15 @@ impl App {
         ui.next_button.connect_clicked(move |_| e.send(json!({"cmd": "next"})));
         let e = self.engine.clone();
         ui.prev_button.connect_clicked(move |_| e.send(json!({"cmd": "previous"})));
-        let e = self.engine.clone();
-        ui.shuffle_button.connect_toggled(move |b| e.send(json!({"cmd": "setShuffle", "on": b.is_active()})));
         let t = self.clone();
-        ui.repeat_button.connect_clicked(move |b| {
-            let m = (t.repeat.get() + 1) % 3;
-            t.repeat.set(m);
-            let (icon, tip) = match m {
-                1 => ("media-playlist-repeat-song-symbolic", "Repeat: one"),
-                2 => ("media-playlist-repeat-symbolic", "Repeat: all"),
-                _ => ("media-playlist-repeat-symbolic", "Repeat: off"),
-            };
-            b.set_icon_name(icon);
-            b.set_tooltip_text(Some(tip));
-            b.set_opacity(if m == 0 { 0.5 } else { 1.0 });
-            t.engine.send(json!({"cmd": "setRepeat", "mode": m}));
+        ui.shuffle_button.connect_toggled(move |b| {
+            t.engine.send(json!({"cmd": "setShuffle", "on": b.is_active()}));
+            if let Some(m) = t.mpris.borrow().as_ref() {
+                m.set_shuffle(b.is_active());
+            }
         });
+        let t = self.clone();
+        ui.repeat_button.connect_clicked(move |_| t.set_repeat_mode((t.repeat.get() + 1) % 3));
         let e = self.engine.clone();
         ui.seek_scale.connect_change_value(move |_, _, v| {
             e.send(json!({"cmd": "seek", "position": v}));
@@ -670,7 +666,17 @@ impl App {
                     "media-playback-start-symbolic"
                 });
                 if let Some(m) = self.mpris.borrow().as_ref() {
-                    m.set_playing(playing);
+                    // Transient states (loading/waiting/seeking/stalled/ended between
+                    // tracks) keep the last MPRIS status instead of flickering to Paused.
+                    match st {
+                        "playing" => m.set_playing(true),
+                        "paused" => m.set_playing(false),
+                        "stopped" | "completed" | "none" => m.set_stopped(),
+                        _ => {}
+                    }
+                }
+                if matches!(st, "stopped" | "completed" | "none") {
+                    self.tray.clear();
                 }
                 if let Some(t) = self.current.borrow().clone() {
                     self.integ.send(IntegMsg::State { track: t, position: self.position.get(), playing });
@@ -740,12 +746,11 @@ impl App {
         self.ui.pos_label.set_label(&fmt_time(pos));
         self.ui.dur_label.set_label(&fmt_time(self.duration.get()));
         if let Some(m) = self.mpris.borrow().as_ref() {
+            // Emits Seeked on jumps > 2 s (seeks, repeat-one restarts, engine resyncs).
             m.set_position_us((pos * 1e6) as i64);
-            if (delta.abs()) > 3.0 {
-                m.seeked((pos * 1e6) as i64);
-            }
         }
         self.update_lyric_line(pos);
+        self.tray.update(self.lyrics.borrow().as_ref(), (pos.max(0.0) * 1000.0) as u64, self.playing.get());
 
         // Last.fm scrobble once the rule is met.
         if !self.scrobbled.get()
@@ -783,6 +788,8 @@ impl App {
         self.started_unix.set(unix_now());
         self.position.set(0.0);
         *self.current.borrow_mut() = item.clone();
+        // The old track's line must not linger on the panel.
+        self.tray.clear();
 
         match &item {
             Some(t) => {
@@ -797,7 +804,7 @@ impl App {
                 self.ui.seek_adj.set_upper(self.duration.get().max(1.0));
                 self.ui.window.set_title(Some(&format!("{} — {}", t.name, t.artist)));
                 if let Some(m) = self.mpris.borrow().as_ref() {
-                    m.set_track(t, None);
+                    m.set_track(t);
                 }
                 self.integ.send(IntegMsg::Track(t.clone()));
                 self.load_lyrics(t.clone());
@@ -808,6 +815,9 @@ impl App {
                 art::load(&self.ui.now_art, "");
                 self.ui.window.set_title(Some("amlite"));
                 self.integ.send(IntegMsg::Clear);
+                if let Some(m) = self.mpris.borrow().as_ref() {
+                    m.clear();
+                }
                 *self.lyrics.borrow_mut() = None;
                 self.render_lyrics();
             }
@@ -842,6 +852,10 @@ impl App {
             // Drop if the track changed meanwhile.
             if this.current.borrow().as_ref().map(|c| c.id.as_str()) != Some(t.id.as_str()) {
                 return;
+            }
+            if let Some(m) = this.mpris.borrow().as_ref() {
+                let text = found.as_ref().filter(|l| !l.is_empty()).map(Lyrics::plain_text);
+                m.set_lyrics_text(text.as_deref());
             }
             *this.lyrics.borrow_mut() = found;
             this.render_lyrics();
@@ -897,10 +911,6 @@ impl App {
             old.remove_css_class("current");
         }
         self.cur_line.set(idx);
-        let text = idx.and_then(|i| l.lines.get(i)).map(|x| x.text.clone());
-        if let (Some(m), Some(t)) = (self.mpris.borrow().as_ref(), self.current.borrow().as_ref()) {
-            m.set_track(t, text.as_deref());
-        }
         if let Some(lbl) = idx.and_then(|i| labels.get(i)) {
             lbl.add_css_class("current");
             if self.ui.stack.visible_child_name().as_deref() == Some("lyrics")
@@ -1471,7 +1481,20 @@ impl App {
         let this = self.clone();
         glib::spawn_future_local(async move {
             match amlite::mpris::Mpris::start(tx).await {
-                Ok(m) => *this.mpris.borrow_mut() = Some(m),
+                Ok(m) => {
+                    // Sync state that may have been set before the server was up.
+                    m.set_shuffle(this.ui.shuffle_button.is_active());
+                    m.set_repeat(this.repeat.get());
+                    m.set_volume(this.ui.volume_adj.value());
+                    if let Some(t) = this.current.borrow().as_ref() {
+                        m.set_track(t);
+                        if let Some(l) = this.lyrics.borrow().as_ref().filter(|l| !l.is_empty()) {
+                            m.set_lyrics_text(Some(&l.plain_text()));
+                        }
+                        m.set_playing(this.playing.get());
+                    }
+                    *this.mpris.borrow_mut() = Some(m);
+                }
                 Err(e) => eprintln!("[mpris] disabled: {e}"),
             }
         });
@@ -1491,6 +1514,9 @@ impl App {
                         "position": (this.position.get() + off_us as f64 / 1e6).max(0.0)})),
                     MprisCmd::SetPosition(us) => e.send(json!({"cmd": "seek", "position": us as f64 / 1e6})),
                     MprisCmd::Volume(v) => this.ui.volume_adj.set_value(v.clamp(0.0, 1.0)),
+                    // Through the UI controls, whose handlers update the engine and MPRIS.
+                    MprisCmd::SetShuffle(on) => this.ui.shuffle_button.set_active(on),
+                    MprisCmd::SetRepeat(mode) => this.set_repeat_mode(mode),
                     MprisCmd::Raise => this.ui.window.present(),
                     #[allow(unreachable_patterns)]
                     _ => {}
@@ -1499,7 +1525,27 @@ impl App {
         });
     }
 
+    /// Repeat mode 0 none / 1 one / 2 all: button, engine and MPRIS `LoopStatus`.
+    fn set_repeat_mode(&self, mode: u8) {
+        let m = mode.min(2);
+        self.repeat.set(m);
+        let (icon, tip) = match m {
+            1 => ("media-playlist-repeat-song-symbolic", "Repeat: one"),
+            2 => ("media-playlist-repeat-symbolic", "Repeat: all"),
+            _ => ("media-playlist-repeat-symbolic", "Repeat: off"),
+        };
+        let b = &self.ui.repeat_button;
+        b.set_icon_name(icon);
+        b.set_tooltip_text(Some(tip));
+        b.set_opacity(if m == 0 { 0.5 } else { 1.0 });
+        self.engine.send(json!({"cmd": "setRepeat", "mode": m}));
+        if let Some(mp) = self.mpris.borrow().as_ref() {
+            mp.set_repeat(m);
+        }
+    }
+
     pub fn shutdown(&self) {
+        self.tray.clear_sync();
         self.finish_track_accounting();
         self.integ.send(IntegMsg::Clear);
         self.engine.stop();
