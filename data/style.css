@@ -33,18 +33,16 @@
 .card-play { opacity: 0; transition: opacity 150ms ease-in-out; box-shadow: 0 2px 6px alpha(black, 0.35); }
 .album-card:hover .card-play, .album-card:focus-within .card-play { opacity: 1; }
 
-/* ── theme: blue accent, deeper cool-tinted backgrounds in dark mode ── */
-:root {
-  --accent-bg-color: #3584e4;
-  --accent-fg-color: #ffffff;
-  --accent-color: #1c6fd6;
-}
-/* selected sidebar row: blue */
+/* ── accent: no fixed colour here. With no song playing (or artwork tinting off) libadwaita
+   uses the GNOME accent it reads (read-only) from the desktop; while a song plays, the
+   artwork accent (a separate, in-app provider) overrides it for this window only. amlite never
+   writes GNOME's accent-color setting. Deeper cool-tinted backgrounds in dark mode: style-dark.css ── */
+/* selected sidebar row: accent */
 .navigation-sidebar > row:selected { background-color: alpha(var(--accent-bg-color), 0.28); }
 .navigation-sidebar > row:selected:hover { background-color: alpha(var(--accent-bg-color), 0.36); }
 .navigation-sidebar > row:selected image { color: var(--accent-color); }
 .navigation-sidebar > row:active { background-color: alpha(var(--accent-bg-color), 0.42); }
-/* cards and track rows: blue tint on hover / press */
+/* cards and track rows: accent tint on hover / press */
 .card-open:hover { background-color: alpha(var(--accent-bg-color), 0.16); }
 .card-open:active { background-color: alpha(var(--accent-bg-color), 0.24); }
 .boxed-list > row.activatable:hover { background-color: alpha(var(--accent-bg-color), 0.10); }

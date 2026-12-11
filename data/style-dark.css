@@ -1,6 +1,5 @@
 /* Dark mode only (loaded by main.rs while AdwStyleManager is dark): deeper, cool-tinted backgrounds. */
 :root {
-  --accent-color: #78aeed;
   --window-bg-color: #1a1c22;
   --view-bg-color: #17191e;
   --headerbar-bg-color: #1f222a;

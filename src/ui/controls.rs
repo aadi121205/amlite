@@ -208,7 +208,8 @@ impl App {
 
     // ───────────── accent colour from artwork ─────────────
 
-    /// Recolour the accent from the track's artwork (or back to the theme's blue).
+    /// Recolour the accent from the track's artwork, or fall back to GNOME's own accent.
+    /// The override lives in an app-local CSS provider: it never touches the desktop setting.
     pub(super) fn update_accent(self: &Rc<Self>, t: Option<&TrackInfo>) {
         let enabled = self.cfg.borrow().ui.artwork_accent;
         let Some(t) = t.filter(|_| enabled) else {
