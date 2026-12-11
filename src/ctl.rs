@@ -51,19 +51,19 @@ fn execute(cmd: Command) -> Res<()> {
             let _ = write!(std::io::stdout(), "{}", cli::HELP);
         }
         Command::Version => say!("amlite {}", cli::VERSION),
-        Command::Play { source: None, .. } => {
+        Command::Play { source: None, background, .. } => {
             let bus = session_bus()?;
             if !has_owner(&bus, MPRIS_NAME) {
-                start_app(&bus)?;
+                start_app(&bus, background)?;
                 say!("Started amlite. Run 'amlite play' again once it has loaded to resume.");
             } else {
                 player_call(&bus, "Play")?;
             }
         }
-        Command::Play { source: Some(src), count, shuffle } => {
+        Command::Play { source: Some(src), count, shuffle, background } => {
             let bus = session_bus()?;
             if !has_owner(&bus, APP_NAME) {
-                start_app(&bus)?;
+                start_app(&bus, background)?;
             }
             wait_for_action(&bus)?;
             let mut n = count.unwrap_or(cli::DEFAULT_COUNT);
@@ -83,7 +83,7 @@ fn execute(cmd: Command) -> Res<()> {
             if has_owner(&bus, APP_NAME) {
                 root_call(&bus, "Raise")?;
             } else {
-                start_app(&bus)?;
+                start_app(&bus, false)?;
             }
         }
         other => return execute_running(other),
@@ -369,10 +369,14 @@ fn wait_for_action(bus: &gio::DBusConnection) -> Res<()> {
     }
 }
 
-/// Launch the GUI detached from this terminal and wait until it owns its bus name.
-fn start_app(bus: &gio::DBusConnection) -> Res<()> {
+/// Launch the GUI (window hidden with `background`) detached from this terminal and wait until it owns its bus name.
+fn start_app(bus: &gio::DBusConnection, background: bool) -> Res<()> {
     let exe = std::env::current_exe().map_err(|e| format!("can't find myself: {e}"))?;
-    Process::new(exe)
+    let mut child = Process::new(exe);
+    if background {
+        child.arg("--background");
+    }
+    child
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

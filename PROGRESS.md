@@ -211,3 +211,4 @@
   - `play ...` auto-starts the app and retries until the engine is ready (up to 40 s)
   - Verified end to end in a private D-Bus session + headless mutter with the mock engine
   - Bugs the e2e run caught: double-boxed variants in `Properties.Set` and the action parameter; `println!` panicking on a closed pipe
+  - `-b/--background` on `play`/`shuffle-recent`: app starts with the window hidden (`App::new(.., show)`, app held until quit). Verified with a Wayland protocol trace: 0 toplevels until `amlite open`

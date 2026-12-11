@@ -100,8 +100,18 @@ How many songs, from 1 to 100.
 .TP
 .BR \-s ", " \-\-shuffle
 Shuffle the songs.
+.TP
+.BR \-b ", " \-\-background
+If amlite has to be started for this command, start it with its window hidden. It keeps
+running (playback, media keys, Discord and Last.fm all work) until \fBamlite quit\fR; use
+\fBamlite open\fR to show the window. Also accepted by \fBshuffle\-recent\fR and plain \fBplay\fR.
+It has no effect if amlite is already running.
 .PP
 For the GUI only:
+.TP
+.B \-\-background
+Start the app with its window hidden (this is what \fBplay \-b\fR launches). Show it with
+\fBamlite open\fR.
 .TP
 .B \-\-mock
 Use a fake offline engine with sample data (no Apple account needed), for testing.
@@ -131,6 +141,14 @@ Play your last five added songs in order, then skip one and turn the volume down
 amlite play recent\-added \-n 5
 amlite next
 amlite volume \-10
+.fi
+.RE
+.PP
+Shuffle your ten newest songs without opening a window, e.g. from a keybinding:
+.PP
+.RS
+.nf
+amlite shuffle\-recent 10 \-b
 .fi
 .RE
 .PP

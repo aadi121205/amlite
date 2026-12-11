@@ -27,6 +27,9 @@ fn main() -> gtk::glib::ExitCode {
     let mut args: Vec<String> = std::env::args().collect();
     let mock = std::env::var_os("AMLITE_MOCK").is_some() || args.iter().any(|a| a == "--mock");
     args.retain(|a| a != "--mock");
+    // `--background`: start with the window hidden (what `amlite play -b` launches).
+    let background = args.iter().any(|a| a == "--background");
+    args.retain(|a| a != "--background");
 
     // Renderer must be chosen before GTK initialises.
     if std::env::var_os("GSK_RENDERER").is_none() && amlite::config::Config::load().ui.low_memory {
@@ -67,7 +70,7 @@ fn main() -> gtk::glib::ExitCode {
             a.ui.window.present();
             return;
         }
-        *s.borrow_mut() = Some(ui::App::new(app, mock));
+        *s.borrow_mut() = Some(ui::App::new(app, mock, !background));
     });
 
     let s = state.clone();

@@ -270,7 +270,9 @@ fn autoplay_from(i: u32) -> Autoplay {
 }
 
 impl App {
-    pub fn new(app: &adw::Application, mock: bool) -> Rc<App> {
+    /// `show`: present the window. Without it (`--background`) the app keeps running hidden until
+    /// `amlite open` / `amlite quit`.
+    pub fn new(app: &adw::Application, mock: bool, show: bool) -> Rc<App> {
         let b = gtk::Builder::from_resource("/io/github/amlite/window.ui");
         macro_rules! o {
             ($id:literal) => {
@@ -436,7 +438,12 @@ impl App {
         }
         this.start_mpris();
         this.start_engine();
-        this.ui.window.present();
+        if show {
+            this.ui.window.present();
+        } else {
+            // No window to keep the app alive: hold it until `quit`.
+            std::mem::forget(app.hold());
+        }
         if let Some(dir) = tour {
             if this.engine.record.get() {
                 crate::tour::run_clicks(this.clone(), dir.into());

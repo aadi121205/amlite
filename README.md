@@ -113,6 +113,7 @@ amlite shuffle-recent 25
 amlite play recent-added -n 10 --shuffle
 amlite play recent-played -n 5
 amlite play playlist "Road Trip" --shuffle
+amlite shuffle-recent -b         # -b: if amlite isn't running, start it with the window hidden
 amlite play | pause | toggle | stop | next | prev
 amlite seek 90 | +15 | -30       # absolute or relative, in seconds
 amlite volume [0-100 | +N | -N]
@@ -122,7 +123,7 @@ amlite queue
 amlite open | quit
 ```
 
-`play ...` and `shuffle-recent` start amlite if it is not running. `amlite --help` lists
+`play ...` and `shuffle-recent` start amlite if it is not running; add `-b` / `--background` to keep the window hidden (it keeps playing until `amlite quit`; `amlite open` shows the window; `amlite --background` starts it hidden). `amlite --help` lists
 everything, and `man amlite` has the full guide (installed by the `.deb` and the tarball's `install.sh`). Exit status: 0 ok, 1 amlite not reachable or the request failed, 2 bad usage.
 
 ## Build from source

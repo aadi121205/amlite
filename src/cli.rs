@@ -62,7 +62,8 @@ pub enum Command {
     Help,
     Version,
     /// `source: None` resumes playback.
-    Play { source: Option<Source>, count: Option<u32>, shuffle: bool },
+    /// `background`: if amlite has to be started, keep its window hidden.
+    Play { source: Option<Source>, count: Option<u32>, shuffle: bool, background: bool },
     Pause,
     Toggle,
     Stop,
@@ -118,6 +119,8 @@ APP
 OPTIONS for play
   -n, --count N                   how many songs (1-100; recent-played holds at most 30)
   -s, --shuffle                   shuffle the songs
+  -b, --background                if amlite has to be started, keep its window hidden
+                                  (also for 'shuffle-recent'; 'amlite --background' starts it hidden)
 
 `play` and `shuffle-recent` start amlite if it is not running and send the request to it; if
 something goes wrong (not signed in, no such playlist) amlite says so in its window. Signing in is
@@ -143,12 +146,13 @@ fn no_args(cmd: &str, rest: &[String]) -> Result<(), String> {
 }
 
 fn parse_play(rest: &[String]) -> Result<Command, String> {
-    let (mut shuffle, mut n) = (false, None);
+    let (mut shuffle, mut background, mut n) = (false, false, None);
     let mut words: Vec<&str> = Vec::new();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-s" | "--shuffle" => shuffle = true,
+            "-b" | "--background" => background = true,
             "-n" | "--count" => {
                 let v = it.next().ok_or_else(|| format!("{a} needs a number"))?;
                 n = Some(count(v)?);
@@ -162,7 +166,7 @@ fn parse_play(rest: &[String]) -> Result<Command, String> {
         if n.is_some() || shuffle {
             return Err("say what to play, e.g. 'play recent-added --shuffle'".into());
         }
-        return Ok(Command::Play { source: None, count: None, shuffle: false });
+        return Ok(Command::Play { source: None, count: None, shuffle: false, background });
     };
     let source = match first.to_ascii_lowercase().as_str() {
         "recent-added" | "recently-added" | "added" | "new" => Source::RecentAdded,
@@ -171,7 +175,7 @@ fn parse_play(rest: &[String]) -> Result<Command, String> {
             if name.is_empty() {
                 return Err("'play playlist' needs a playlist name".into());
             }
-            return Ok(Command::Play { source: Some(Source::Playlist(name.join(" "))), count: n, shuffle });
+            return Ok(Command::Play { source: Some(Source::Playlist(name.join(" "))), count: n, shuffle, background });
         }
         other => {
             return Err(format!(
@@ -182,7 +186,7 @@ fn parse_play(rest: &[String]) -> Result<Command, String> {
     if !name.is_empty() {
         return Err(format!("unexpected '{}'", name.join(" ")));
     }
-    Ok(Command::Play { source: Some(source), count: n, shuffle })
+    Ok(Command::Play { source: Some(source), count: n, shuffle, background })
 }
 
 /// Parse the arguments after the program name. `args` must not be empty.
@@ -194,12 +198,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "-v" | "--version" | "version" => Command::Version,
         "play" => return parse_play(rest),
         "shuffle-recent" => {
-            let n = match rest {
+            let background = rest.iter().any(|a| a == "-b" || a == "--background");
+            let rest: Vec<&String> = rest.iter().filter(|a| *a != "-b" && *a != "--background").collect();
+            let n = match rest.as_slice() {
                 [] => None,
                 [n] => Some(count(n)?),
-                _ => return Err("usage: shuffle-recent [N]".into()),
+                _ => return Err("usage: shuffle-recent [N] [-b]".into()),
             };
-            Command::Play { source: Some(Source::RecentAdded), count: n, shuffle: true }
+            Command::Play { source: Some(Source::RecentAdded), count: n, shuffle: true, background }
         }
         "pause" => no_args(&c, rest).map(|_| Command::Pause)?,
         "toggle" | "playpause" => no_args(&c, rest).map(|_| Command::Toggle)?,
@@ -265,7 +271,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 /// its own flags (`--mock`, GApplication's `--gapplication-*`).
 pub fn is_cli(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
-        None | Some("--mock") => false,
+        None | Some("--mock" | "--background") => false,
         Some(a) if a.starts_with("--gapplication") => false,
         Some(_) => true,
     }
@@ -349,7 +355,7 @@ mod tests {
     }
 
     fn play(source: Option<Source>, count: Option<u32>, shuffle: bool) -> Command {
-        Command::Play { source, count, shuffle }
+        Command::Play { source, count, shuffle, background: false }
     }
 
     #[test]
@@ -374,6 +380,18 @@ mod tests {
         assert_eq!(p("play recent-added --count=5 -s"), Ok(play(Some(Source::RecentAdded), Some(5), true)));
         assert_eq!(p("play added"), Ok(play(Some(Source::RecentAdded), None, false)));
         assert_eq!(p("play recent-played -n 3"), Ok(play(Some(Source::RecentPlayed), Some(3), false)));
+    }
+
+    #[test]
+    fn background_modifier() {
+        let bg = |source, count, shuffle| Command::Play { source, count, shuffle, background: true };
+        assert_eq!(p("play -b"), Ok(bg(None, None, false)));
+        assert_eq!(p("play recent-added -s -b"), Ok(bg(Some(Source::RecentAdded), None, true)));
+        assert_eq!(p("play --background recent-played -n 2"), Ok(bg(Some(Source::RecentPlayed), Some(2), false)));
+        assert_eq!(p("shuffle-recent -b"), Ok(bg(Some(Source::RecentAdded), None, true)));
+        assert_eq!(p("shuffle-recent 7 --background"), Ok(bg(Some(Source::RecentAdded), Some(7), true)));
+        assert_eq!(p("play playlist Mix -b"), Ok(bg(Some(Source::Playlist("Mix".into())), None, false)));
+        assert!(p("shuffle-recent -b 1 2").is_err());
     }
 
     #[test]
@@ -481,6 +499,7 @@ mod tests {
         let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(!is_cli(&v(&[])));
         assert!(!is_cli(&v(&["--mock"])));
+        assert!(!is_cli(&v(&["--background"])));
         assert!(!is_cli(&v(&["--gapplication-service"])));
         assert!(is_cli(&v(&["play"])));
         assert!(is_cli(&v(&["--version"])));
