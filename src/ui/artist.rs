@@ -103,6 +103,7 @@ impl App {
             let (this, ids) = (self.clone(), ids.clone());
             b.connect_clicked(move |_| {
                 this.ui.shuffle_button.set_active(shuffle);
+                this.set_mpris_active_playlist(None);
                 this.engine.send(json!({"cmd": "setQueue", "kind": "songs", "ids": ids, "shuffle": shuffle}));
             });
             buttons.append(&b);

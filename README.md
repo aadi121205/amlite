@@ -7,7 +7,7 @@ There's no Electron and no visible browser. The UI is fully native, and only a s
 windowless web engine handles Apple's DRM-protected audio.
 
 > [!WARNING]
-> **Beta release (0.1.2).** amlite is beta software: expect bugs, rough edges and
+> **Beta release (0.1.3).** amlite is beta software: expect bugs, rough edges and
 > changes between versions. Please [report issues](https://github.com/aadi121205/amlite/issues).
 
 > **Status:** early but usable day to day. Sign-in, library, search, playback, lyrics,
@@ -51,8 +51,12 @@ windowless web engine handles Apple's DRM-protected audio.
   player has no Lossless or Dolby Atmos.
 - **System integration:**
   - MPRIS (`org.mpris.MediaPlayer2.amlite`) for media keys, GNOME's media controls and
-    shell extensions. Track changes reset the position correctly, and the full lyrics
-    are exposed in `xesam:asText`.
+    shell extensions. Track changes reset the position correctly. All four MPRIS
+    interfaces are implemented: the play queue (`TrackList`: jump to, add or remove songs),
+    your library playlists (`Playlists`), and `OpenUri` for `music.apple.com` links.
+    Metadata includes track/disc number, composer, release date, Loved (`userRating`), play
+    count, explicit/audio-quality flags (`amlite:explicit`, `amlite:audioTraits`), and the
+    lyrics in `xesam:asText` (word-timed LRC when synced).
   - Live synced lyric lines, with word timing, are pushed to the
     [Dynamic Music Pill](https://extensions.gnome.org/) extension via its
     `org.gnome.Shell.TrayLyric` interface.
@@ -75,7 +79,7 @@ modules). Prebuilt `.deb` files are attached to the
 [GitHub releases](https://github.com/aadi121205/amlite/releases):
 
 ```sh
-sudo apt install ./amlite_0.1.2_amd64.deb
+sudo apt install ./amlite_0.1.3_amd64.deb
 ```
 
 ### Portable binary
@@ -84,9 +88,9 @@ Each release also has `amlite-<ver>-x86_64-linux.tar.gz`, a prebuilt binary plus
 engine. It needs GTK4 >= 4.18, libadwaita >= 1.7 and python3 with PySide6 QtWebEngine.
 
 ```sh
-tar xzf amlite-0.1.2-x86_64-linux.tar.gz
-amlite-0.1.2-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
-amlite-0.1.2-x86_64-linux/install.sh --uninstall
+tar xzf amlite-0.1.3-x86_64-linux.tar.gz
+amlite-0.1.3-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
+amlite-0.1.3-x86_64-linux/install.sh --uninstall
 ```
 
 **Widevine:** the engine needs the Widevine CDM for DRM playback. Installing Google

@@ -80,6 +80,33 @@ impl Lyrics {
         self.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
     }
 
+    /// Synced lyrics as (enhanced) LRC: `[mm:ss.xx]` per line and, when word timings are
+    /// known, `<mm:ss.xx>` before every word plus a closing tag where a word ends before the
+    /// next one starts. Unsynced lyrics come back as plain text. [`parse_lrc`] reads it back.
+    pub fn to_lrc(&self) -> String {
+        if !self.synced {
+            return self.plain_text();
+        }
+        let mut out = String::new();
+        for l in self.lines.iter().filter(|l| !l.text.trim().is_empty()) {
+            out.push_str(&format!("[{}]", lrc_stamp(l.start_ms)));
+            if l.words.is_empty() {
+                out.push_str(l.text.trim());
+            } else {
+                for (k, w) in l.words.iter().enumerate() {
+                    out.push_str(&format!("<{}>{}", lrc_stamp(w.start_ms), w.text));
+                    let next = l.words.get(k + 1).map(|n| n.start_ms);
+                    if w.end_ms > w.start_ms && next.is_none_or(|n| w.end_ms < n) {
+                        out.push_str(&format!("<{}>", lrc_stamp(w.end_ms)));
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        out.truncate(out.trim_end().len());
+        out
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lines.iter().all(|l| l.text.trim().is_empty())
     }
@@ -407,6 +434,12 @@ pub fn parse_ttml(src: &str) -> Lyrics {
 /// Enhanced-LRC word: (start ms, text).
 type TimedChunk = (u64, String);
 
+/// `mm:ss.xx` (centiseconds, rounded) for an LRC tag.
+fn lrc_stamp(ms: u64) -> String {
+    let cs = (ms + 5) / 10;
+    format!("{:02}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100)
+}
+
 /// Parse a `[mm:ss.xx]`-style tag body as a timestamp.
 fn lrc_time(tag: &str) -> Option<u64> {
     let tag = tag.trim();
@@ -497,7 +530,11 @@ pub fn parse_lrc(src: &str) -> Lyrics {
                 if !w.trim().is_empty() {
                     words.push(Word { start_ms: shift(*t), end_ms: wend, text: w.trim_start().to_string() });
                 } else if let Some(prev) = words.last_mut() {
-                    prev.end_ms = wend;
+                    // A tag with no word after it closes the previous word (which already
+                    // ends at this tag); whitespace after it still separates the words.
+                    if !w.is_empty() && !prev.text.ends_with(char::is_whitespace) {
+                        prev.text.push(' ');
+                    }
                 }
             }
             if let Some(last) = words.last_mut() {
@@ -681,6 +718,30 @@ mod tests {
         assert_eq!((b.start_ms, b.end_ms), (5000, 6000));
         assert_eq!(b.text, "Duet part");
         assert_eq!(b.agent.as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn lrc_export_round_trips() {
+        assert_eq!(lrc_stamp(62_345), "01:02.35");
+        assert_eq!(lrc_stamp(0), "00:00.00");
+        let l = parse_ttml(WORD_TTML);
+        let lrc = l.to_lrc();
+        assert!(lrc.starts_with("[00:01.00]<00:01.00>Hel<00:01.40>lo <00:01.90><00:02.00>dar"), "{lrc}");
+        let back = parse_lrc(&lrc);
+        assert!(back.synced);
+        assert_eq!(back.lines.len(), l.lines.len());
+        for (a, b) in l.lines.iter().zip(&back.lines) {
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.start_ms, b.start_ms);
+            let wa: Vec<_> = a.words.iter().map(|w| (w.start_ms, w.end_ms, w.text.trim())).collect();
+            let wb: Vec<_> = b.words.iter().map(|w| (w.start_ms, w.end_ms, w.text.trim())).collect();
+            assert_eq!(wa, wb);
+        }
+        // Line-timed and unsynced lyrics.
+        let lt = parse_lrc("[00:01.00]One\n[00:03.50]Two");
+        assert_eq!(lt.to_lrc(), "[00:01.00]One\n[00:03.50]Two");
+        let plain = parse_plain("a\nb");
+        assert_eq!(plain.to_lrc(), "a\nb");
     }
 
     #[test]

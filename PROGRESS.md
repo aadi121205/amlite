@@ -186,6 +186,15 @@
 - [x] Actual DRM audio playback (confirmed on the user's account)
 - [ ] Item mapping on real data
 
+### Done (0.1.3: full MPRIS, 2026-12-11)
+- [x] TrackList (the queue: GoTo, RemoveTrack, AddTrack from song links), Playlists (library
+  playlists, ActivatePlaylist, ActivePlaylist), OpenUri for music.apple.com links, Quit
+- [x] Metadata: track/disc number, composer, release date, Loved, play count, last played,
+  `amlite:explicit`, `amlite:audioTraits`; library songs link to their catalog URL
+- [x] `xesam:asText` is word-timed LRC for synced lyrics, so Dynamic Music Pill uses Apple's lyrics
+  for its own view too; the LRC parser now keeps a word's end at a closing `<mm:ss.xx>` tag
+- [x] Checked live in mock mode on a private bus: playlist activated, queue listed, GoTo and Next
+
 ### Next
 - [x] User completes a real Apple ID sign-in and plays a song (first real DRM playback test)
 - [x] Packaging (.deb, install script, release)

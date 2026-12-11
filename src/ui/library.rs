@@ -295,6 +295,7 @@ impl App {
                 let (a, rating, rid, set_labels) = (a.clone(), rating.clone(), rid.clone(), set_labels.clone());
                 glib::spawn_future_local(async move {
                     if a.set_rating(ty, &rid, new).await {
+                        a.note_rating(ty, &rid);
                         rating.set(new);
                         set_labels(new);
                         a.toast(match new {

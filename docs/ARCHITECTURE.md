@@ -150,9 +150,13 @@ With a web-player token the page runs under `https://music.apple.com/` (the toke
 - `discord.rs`: `Discord::new(client_id)`, `set(&TrackInfo, position, playing)`, `clear()`; never panics if Discord isn't running (reconnect lazily).
 - `mpris.rs`: `org.mpris.MediaPlayer2.amlite` via `mpris-server`; runs on glib main loop;
   property changes/signals are applied in order by one task. A track change emits `Metadata`
-  then `Seeked(0)`; position jumps > 2 s emit `Seeked`. `xesam:asText` = the track's full plain
-  lyrics (key omitted when there are none). Forwards Play/Pause/PlayPause/Stop/Next/Previous/
-  Seek/SetPosition/Volume/Shuffle/LoopStatus as an `MprisCmd` over async_channel.
+  then `Seeked(0)`; position jumps > 2 s emit `Seeked`. `xesam:asText` = the track's lyrics as
+  enhanced LRC when synced, plain text otherwise (key omitted when there are none). Built on
+  `LocalServer` with Root, Player, TrackList (queue; ids `/org/amlite/track/<id>`, `_2`… for
+  repeats; GoTo/RemoveTrack/AddTrack) and Playlists (library playlists, `/org/amlite/playlist/<id>`).
+  Forwards Play/Pause/PlayPause/Stop/Next/Previous/Seek/SetPosition/Volume/Shuffle/LoopStatus/
+  Raise/Quit, OpenUri (Apple Music links), GoTo/Remove/AddSong and ActivatePlaylist as an
+  `MprisCmd` over async_channel.
 - `traylyric.rs`: pushes the live synced line (with word timings + `positionMs` ≤ 4 Hz) to
   `org.gnome.Shell.TrayLyric.UpdateLyric` (GNOME Dynamic Music Pill), sender `"amlite"`;
   `""` on track change / stop / end of lyrics. Watches the name; silent when absent.
@@ -394,8 +398,10 @@ After a successful sign-in the app restarts the engine once: Apple's sign-in pag
 - `src/mpris.rs` — `org.mpris.MediaPlayer2.amlite` (mpris-server, glib main loop). All
   property changes go through one ordered queue. On a new track: Metadata (new trackid,
   length), then `Seeked(0)` and Position 0; `Seeked` also on any jump > 2 s. `xesam:asText`
-  holds the track's full plain lyrics (omitted when none). Engine states map to
-  Playing / Paused / Stopped; Shuffle and LoopStatus are wired both ways.
+  holds the track's lyrics, word-timed LRC when synced (omitted when none). Engine states map to
+  Playing / Paused / Stopped; Shuffle and LoopStatus are wired both ways. The queue is mirrored
+  to `TrackList` on every engine `queue` event, library playlists to `Playlists`; Loved and
+  play count of the current track come from Apple ratings and the local history.
 - `src/traylyric.rs` — pushes the live synced line to the Dynamic Music Pill via
   `org.gnome.Shell.TrayLyric.UpdateLyric(json)` (`{content, time, sender:"amlite", words?,
   positionMs?}`); watches the bus name, sends nothing when absent or paused, `""` on
