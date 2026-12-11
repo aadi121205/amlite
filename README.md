@@ -103,6 +103,9 @@ sudo apt update && sudo apt install amlite     # later: sudo apt upgrade
 The repository is signed (key `812D 2163 8D80 E985 BD04 3E99 5656 25AE 7750 2805`) and served over HTTPS;
 how it is built and deployed is described in `deploy/apt/README.md`.
 
+Every release ships a `SHA256SUMS` file. To check a manual download:
+`sha256sum -c --ignore-missing SHA256SUMS`.
+
 ### Portable binary
 
 Each release also has `amlite-<ver>-x86_64-linux.tar.gz`, a prebuilt binary plus the
