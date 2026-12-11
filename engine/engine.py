@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-ENGINE_VERSION = "0.1.1"
+ENGINE_VERSION = "0.1.3"
 MUSICKIT_URL = "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
 DEFAULT_ORIGIN = "https://amlite.app/"
 
@@ -606,6 +606,12 @@ function mapItem(it) {
     artistId: first(rel.artists),
     albumId: albumId,
     url: url,
+    trackNumber: a.trackNumber || it.trackNumber || null,
+    discNumber: a.discNumber || it.discNumber || null,
+    composer: a.composerName || null,
+    releaseDate: a.releaseDate || it.releaseDate || null,
+    explicit: (a.contentRating || it.contentRating) === 'explicit' ? true : null,
+    audioTraits: Array.isArray(a.audioTraits) && a.audioTraits.length ? a.audioTraits : null,
   };
   const cat = a.playParams && a.playParams.catalogId;
   if (cat && cat !== it.id) o.catalogId = String(cat);
@@ -2758,7 +2764,8 @@ class MockPlayer:
                 "album": a["albumName"], "artworkUrl": a["artwork"]["url"],
                 "durationMs": a["durationInMillis"], "isrc": a["isrc"], "genres": a["genreNames"],
                 "artistId": self.lib.songs[sid]["artistId"], "albumId": self.lib.songs[sid]["albumId"],
-                "url": a["url"]}
+                "url": a["url"], "trackNumber": a["trackNumber"], "discNumber": a["discNumber"],
+                "composer": a["composerName"], "releaseDate": a["releaseDate"]}
 
     def set_state(self, s):
         if s != self.state:

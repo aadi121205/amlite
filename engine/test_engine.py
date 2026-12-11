@@ -26,7 +26,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(HERE, "engine.py")
 STATES = {"none", "loading", "playing", "paused", "stopped", "ended", "waiting", "seeking", "completed"}
 ITEM_KEYS = {"id", "type", "name", "artist", "album", "artworkUrl", "durationMs", "isrc", "genres",
-             "artistId", "albumId", "url", "catalogId"}
+             "artistId", "albumId", "url", "catalogId", "trackNumber", "discNumber", "composer",
+             "releaseDate", "explicit", "audioTraits"}
 
 
 class Fail(AssertionError):

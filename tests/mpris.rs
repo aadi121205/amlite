@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use amlite::model::TrackInfo;
-use amlite::mpris::{Mpris, MprisCmd};
+use amlite::mpris::{LinkKind, Mpris, MprisCmd, PlaylistEntry, TrackStats};
 use common::{PrivateBus, settle, sh, wait_until};
 use gtk::{gio, glib};
 
@@ -230,6 +230,105 @@ async fn run() {
     assert_eq!(expect_cmd(&rx).await, MprisCmd::Volume(0.5));
     sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Raise", &[])).await;
     assert_eq!(expect_cmd(&rx).await, MprisCmd::Raise);
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Quit", &[])).await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::Quit);
+    assert!(rx.is_empty());
+
+    // OpenUri: Apple Music links play; anything else is refused.
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.OpenUri", &["https://music.apple.com/us/album/x/1?i=42"])).await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::Open { kind: LinkKind::Song, id: "42".into() });
+    let bad = sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Player.OpenUri", &["file:///x.mp3"])).await;
+    assert!(rx.is_empty(), "{bad}");
+
+    // Extra metadata and stats of the current track.
+    let mut t3 = track("555", "Detailed", 100_000);
+    t3.track_number = 3;
+    t3.disc_number = 1;
+    t3.composer = "Some Writer".into();
+    t3.release_date = "2021-07-09".into();
+    t3.explicit = true;
+    t3.audio_traits = vec!["lossless".into()];
+    mpris.set_track(&t3);
+    mpris.set_stats(TrackStats { rating: Some(1), play_count: 12, last_played: Some(86_400) });
+    settle(300).await;
+    let md = get(&name, "Metadata").await;
+    for needle in [
+        "'xesam:trackNumber': <3>",
+        "'xesam:discNumber': <1>",
+        "'xesam:composer': <['Some Writer']>",
+        "'xesam:contentCreated': <'2021-07-09T00:00:00Z'>",
+        "'xesam:userRating': <1.0>",
+        "'xesam:useCount': <12>",
+        "'xesam:lastUsed': <'1970-01-02T00:00:00Z'>",
+        "'amlite:explicit': <true>",
+        "'amlite:audioTraits': <['lossless']>",
+    ] {
+        assert!(md.contains(needle), "missing {needle} in {md}");
+    }
+
+    // TrackList: the queue, with a song queued twice; the current entry is the 2nd copy.
+    let root = sh(gdbus_call(&name, "org.freedesktop.DBus.Properties.GetAll", &["org.mpris.MediaPlayer2"])).await;
+    assert!(root.contains("'HasTrackList': <true>"), "{root}");
+    signals.borrow_mut().clear();
+    let q = vec![track("1", "One", 1000), track("555", "Detailed", 100_000), track("2", "Two", 1000), track("555", "Detailed", 100_000)];
+    let mut q = q;
+    q[1] = t3.clone();
+    q[3] = t3.clone();
+    mpris.set_queue(q, 3);
+    wait_until("TrackListReplaced", 5, seen("TrackListReplaced")).await;
+    let tl = |prop: &'static str| {
+        let name = name.clone();
+        async move {
+            sh(gdbus_call(&name, "org.freedesktop.DBus.Properties.Get", &["org.mpris.MediaPlayer2.TrackList", prop])).await
+        }
+    };
+    let tracks = tl("Tracks").await;
+    assert!(
+        tracks.contains("[objectpath '/org/amlite/track/1', '/org/amlite/track/555', '/org/amlite/track/2', '/org/amlite/track/555_2']"),
+        "{tracks}"
+    );
+    assert!(tl("CanEditTracks").await.contains("true"));
+    // Metadata follows the queue entry's id, so SetPosition with it works.
+    assert!(get(&name, "Metadata").await.contains("'/org/amlite/track/555_2'"));
+    let md = sh(gdbus_call(&name, "org.mpris.MediaPlayer2.TrackList.GetTracksMetadata",
+        &["['/org/amlite/track/2', '/org/amlite/track/555_2', '/org/amlite/track/nope']"])).await;
+    assert!(md.contains("'xesam:title': <'Two'>") && md.contains("'xesam:useCount': <12>"), "{md}");
+    assert_eq!(md.matches("mpris:trackid").count(), 2, "{md}");
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.TrackList.GoTo", &["/org/amlite/track/2"])).await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::GoTo(2));
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.TrackList.RemoveTrack", &["/org/amlite/track/1"])).await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::Remove(0));
+    // The current track can't be removed.
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.TrackList.RemoveTrack", &["/org/amlite/track/555_2"])).await;
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.TrackList.AddTrack",
+        &["https://music.apple.com/us/song/x/77", "/org/amlite/track/555_2", "false"])).await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::AddSong { id: "77".into(), next: true, play: false });
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.TrackList.AddTrack",
+        &["https://music.apple.com/us/song/x/78", "/org/mpris/MediaPlayer2/TrackList/NoTrack", "true"])).await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::AddSong { id: "78".into(), next: true, play: true });
+    assert!(rx.is_empty());
+
+    // Playlists.
+    mpris.set_playlists(vec![
+        PlaylistEntry { id: "p.Zed".into(), name: "zed".into(), art_url: String::new() },
+        PlaylistEntry { id: "p.Abc".into(), name: "Abc".into(), art_url: "https://x/a.jpg".into() },
+    ]);
+    mpris.set_active_playlist(Some(PlaylistEntry { id: "p.Abc".into(), name: "Abc".into(), art_url: String::new() }));
+    settle(300).await;
+    let pl = |prop: &'static str| {
+        let name = name.clone();
+        async move {
+            sh(gdbus_call(&name, "org.freedesktop.DBus.Properties.Get", &["org.mpris.MediaPlayer2.Playlists", prop])).await
+        }
+    };
+    assert!(pl("PlaylistCount").await.contains("uint32 2"));
+    let active = pl("ActivePlaylist").await;
+    assert!(active.contains("true") && active.contains("/org/amlite/playlist/p_Abc"), "{active}");
+    let list = sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Playlists.GetPlaylists", &["0", "10", "Alphabetical", "false"])).await;
+    let (a, z) = (list.find("'Abc'").unwrap(), list.find("'zed'").unwrap());
+    assert!(a < z, "{list}");
+    sh(gdbus_call(&name, "org.mpris.MediaPlayer2.Playlists.ActivatePlaylist", &["/org/amlite/playlist/p_Zed"])).await;
+    assert_eq!(expect_cmd(&rx).await, MprisCmd::ActivatePlaylist("p.Zed".into()));
     assert!(rx.is_empty());
 
     // Nothing playing: Stopped, empty metadata, position 0.

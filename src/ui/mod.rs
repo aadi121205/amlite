@@ -164,6 +164,8 @@ pub struct App {
     route: RefCell<Option<Route>>,
     /// The user's library playlists (id, name), for "Add to Playlist".
     library_playlists: RefCell<Vec<(String, String)>>,
+    /// Library playlists with artwork, as offered over MPRIS `Playlists`.
+    mpris_playlists: RefCell<Vec<amlite::mpris::PlaylistEntry>>,
     /// Album / playlist shown on the list page: (resource type, id, name).
     list_resource: RefCell<Option<(String, String, String)>>,
     /// Set while the love button is updated from the API (not a user click).
@@ -385,6 +387,7 @@ impl App {
             nav_back: RefCell::new(Vec::new()),
             route: RefCell::new(None),
             library_playlists: RefCell::new(Vec::new()),
+            mpris_playlists: RefCell::new(Vec::new()),
             list_resource: RefCell::new(None),
             list_love_syncing: Cell::new(false),
             sleep_source: RefCell::new(None),
@@ -857,6 +860,11 @@ impl App {
         } else {
             self.ui.sidebar_playlists.remove_all();
             self.ui.sidebar_playlists_header.set_visible(false);
+            self.mpris_playlists.borrow_mut().clear();
+            if let Some(m) = self.mpris.borrow().as_ref() {
+                m.set_playlists(Vec::new());
+                m.set_active_playlist(None);
+            }
             if !self.signin_pending.get() {
                 self.show_signin_page();
             }
@@ -939,6 +947,7 @@ impl App {
                 if self.ui.queue_split.shows_sidebar() {
                     self.refresh_queue();
                 }
+                self.sync_mpris_queue();
                 crate::autoplay::maybe_fill(self);
             }
             "volume" => {
@@ -1076,6 +1085,7 @@ impl App {
                 if let Some(m) = self.mpris.borrow().as_ref() {
                     m.set_track(t);
                 }
+                self.update_mpris_stats(t.clone());
                 self.integ.send(IntegMsg::Track(t.clone()));
                 self.load_lyrics(t.clone());
                 self.update_accent(Some(t));
@@ -1130,7 +1140,7 @@ impl App {
                 return;
             }
             if let Some(m) = this.mpris.borrow().as_ref() {
-                let text = found.as_ref().filter(|l| !l.is_empty()).map(Lyrics::plain_text);
+                let text = found.as_ref().filter(|l| !l.is_empty()).map(Lyrics::to_lrc);
                 m.set_lyrics_text(text.as_deref());
             }
             *this.lyrics.borrow_mut() = found;
@@ -1449,6 +1459,14 @@ impl App {
             return self.toast(&format!("Can't play {ty}"));
         };
         self.toast(&format!("Playing {name}"));
+        self.set_mpris_active_playlist((kind == "playlist").then(|| {
+            let art = r.pointer("/attributes/artwork/url").and_then(Value::as_str).unwrap_or("");
+            let mut p = self.playlist_entry(&id, &name);
+            if p.art_url.is_empty() && !art.is_empty() {
+                p.art_url = art::sized(art, amlite::mpris::ART_SIZE);
+            }
+            p
+        }));
         let t = self.clone();
         glib::spawn_future_local(async move {
             let cmd = json!({"cmd": "setQueue", "kind": kind, "ids": [id], "shuffle": false});
@@ -1651,6 +1669,9 @@ impl App {
             return self.toast("Nothing to play yet");
         }
         self.ui.shuffle_button.set_active(shuffle);
+        self.set_mpris_active_playlist(
+            (ctx.kind == "playlist").then(|| self.playlist_entry(&ctx.id, &self.ui.list_title.label())),
+        );
         let cmd = if ctx.kind == "album" || ctx.kind == "playlist" {
             json!({"cmd": "setQueue", "kind": ctx.kind, "ids": [ctx.id], "startIndex": index, "shuffle": shuffle})
         } else {
@@ -1743,6 +1764,7 @@ impl App {
             let mut path = "/v1/me/library/playlists".to_string();
             let mut params = json!({"limit": 100});
             let mut rows: Vec<(String, String)> = Vec::new();
+            let mut entries: Vec<amlite::mpris::PlaylistEntry> = Vec::new();
             // A few pages at most: the sidebar is for quick access, the Playlists page has all.
             for _ in 0..5 {
                 let Ok(v) = this.engine.api(&path, params).await else { break };
@@ -1751,6 +1773,12 @@ impl App {
                     let name = r.pointer("/attributes/name").and_then(Value::as_str).unwrap_or("Untitled");
                     if !id.is_empty() {
                         rows.push((id.to_string(), name.to_string()));
+                        let art = r.pointer("/attributes/artwork/url").and_then(Value::as_str).unwrap_or("");
+                        entries.push(amlite::mpris::PlaylistEntry {
+                            id: id.to_string(),
+                            name: name.to_string(),
+                            art_url: if art.is_empty() { String::new() } else { art::sized(art, amlite::mpris::ART_SIZE) },
+                        });
                     }
                 }
                 match v["next"].as_str() {
@@ -1762,6 +1790,10 @@ impl App {
                 return;
             }
             *this.library_playlists.borrow_mut() = rows.clone();
+            if let Some(m) = this.mpris.borrow().as_ref() {
+                m.set_playlists(entries.clone());
+            }
+            *this.mpris_playlists.borrow_mut() = entries;
             let list = &this.ui.sidebar_playlists;
             list.remove_all();
             for (id, name) in &rows {
@@ -1886,7 +1918,9 @@ impl App {
         let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
         for (i, s) in songs.iter().enumerate() {
             let (e, ids) = (self.engine.clone(), ids.clone());
+            let t = self.clone();
             lb.append(&self.track_row(s, move || {
+                t.set_mpris_active_playlist(None);
                 e.send(json!({"cmd": "setQueue", "kind": "songs", "ids": ids, "startIndex": i}))
             }));
         }
@@ -2209,11 +2243,16 @@ impl App {
                     if let Some(t) = this.current.borrow().as_ref() {
                         m.set_track(t);
                         if let Some(l) = this.lyrics.borrow().as_ref().filter(|l| !l.is_empty()) {
-                            m.set_lyrics_text(Some(&l.plain_text()));
+                            m.set_lyrics_text(Some(&l.to_lrc()));
                         }
                         m.set_playing(this.playing.get());
                     }
+                    m.set_playlists(this.mpris_playlists.borrow().clone());
                     *this.mpris.borrow_mut() = Some(m);
+                    this.sync_mpris_queue();
+                    if let Some(t) = this.current.borrow().clone() {
+                        this.update_mpris_stats(t);
+                    }
                 }
                 Err(e) => eprintln!("[mpris] disabled: {e}"),
             }
@@ -2238,11 +2277,123 @@ impl App {
                     MprisCmd::SetShuffle(on) => this.ui.shuffle_button.set_active(on),
                     MprisCmd::SetRepeat(mode) => this.set_repeat_mode(mode),
                     MprisCmd::Raise => this.ui.window.present(),
-                    #[allow(unreachable_patterns)]
-                    _ => {}
+                    MprisCmd::Quit => {
+                        let _ = WidgetExt::activate_action(&this.ui.window, "app.quit", None);
+                    }
+                    MprisCmd::Open { kind, id } => {
+                        let pl = (kind == amlite::mpris::LinkKind::Playlist).then(|| this.playlist_entry(&id, ""));
+                        this.set_mpris_active_playlist(pl);
+                        let cmd = json!({"cmd": "setQueue", "kind": kind.queue_kind(), "ids": [id], "shuffle": false});
+                        let t = this.clone();
+                        glib::spawn_future_local(async move {
+                            if let Err(e) = t.engine.request(cmd).await {
+                                t.toast(&format!("Couldn't play that link: {e}"));
+                            }
+                        });
+                    }
+                    MprisCmd::GoTo(i) => e.send(json!({"cmd": "changeToIndex", "index": i})),
+                    MprisCmd::Remove(i) => this.queue_edit(json!({"cmd": "removeFromQueue", "index": i})),
+                    MprisCmd::AddSong { id, next, play } => {
+                        let t = this.clone();
+                        glib::spawn_future_local(async move {
+                            let cmd = json!({"cmd": if next { "playNext" } else { "playLater" }, "ids": [id]});
+                            match t.engine.request(cmd).await {
+                                Ok(_) if play => t.engine.send(json!({"cmd": "next"})),
+                                Ok(_) => {}
+                                Err(e) => t.toast(&format!("Couldn't add to the queue: {e}")),
+                            }
+                        });
+                    }
+                    MprisCmd::ActivatePlaylist(id) => {
+                        this.set_mpris_active_playlist(Some(this.playlist_entry(&id, "")));
+                        e.send(json!({"cmd": "setQueue", "kind": "playlist", "ids": [id], "shuffle": false}));
+                    }
                 }
             }
         });
+    }
+
+    /// Push the engine's queue to MPRIS `TrackList`.
+    pub(super) fn sync_mpris_queue(self: &Rc<Self>) {
+        if self.mpris.borrow().is_none() {
+            return;
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let Ok(v) = this.engine.request(json!({"cmd": "getQueue"})).await else { return };
+            let items: Vec<TrackInfo> =
+                v["items"].as_array().into_iter().flatten().map(TrackInfo::from_item).collect();
+            if let Some(m) = this.mpris.borrow().as_ref() {
+                m.set_queue(items, v["position"].as_i64().unwrap_or(-1));
+            }
+        });
+    }
+
+    /// The rating endpoint type and id for a track.
+    pub(super) fn track_rating_id(t: &TrackInfo) -> (&'static str, String) {
+        if t.id.starts_with("i.") && t.catalog_id.is_empty() {
+            ("library-songs", t.id.clone())
+        } else {
+            ("songs", t.catalog_or_id().to_string())
+        }
+    }
+
+    /// Loved state (Apple) and play count / last play (local history) of the current
+    /// track → MPRIS `xesam:userRating`, `xesam:useCount`, `xesam:lastUsed`.
+    fn update_mpris_stats(self: &Rc<Self>, t: TrackInfo) {
+        if self.mpris.borrow().is_none() {
+            return;
+        }
+        let (mut plays, mut last) = (0u32, None::<i64>);
+        for e in self.history.borrow().events().iter().filter(|e| e.id == t.id) {
+            if !matches!(e.kind, amlite::history::EventKind::Skip) {
+                plays += 1;
+                last = Some(last.map_or(e.time, |l: i64| l.max(e.time)));
+            }
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let (ty, id) = Self::track_rating_id(&t);
+            let rating = if this.authorized.get() && !this.mock && !id.is_empty() {
+                match this.engine.api(&format!("/v1/me/ratings/{ty}/{id}"), json!({})).await {
+                    Ok(v) => Some(v.pointer("/data/0/attributes/value").and_then(Value::as_i64).unwrap_or(0)),
+                    // 404 = not rated.
+                    Err(e) if e.contains("404") => Some(0),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if this.current.borrow().as_ref().map(|c| &c.id) != Some(&t.id) {
+                return;
+            }
+            if let Some(m) = this.mpris.borrow().as_ref() {
+                m.set_stats(amlite::mpris::TrackStats { rating, play_count: plays, last_played: last });
+            }
+        });
+    }
+
+    /// A rating was changed in the app: refresh MPRIS if it is the current track's.
+    pub(super) fn note_rating(self: &Rc<Self>, ty: &str, id: &str) {
+        let cur = self.current.borrow().clone();
+        if let Some(t) = cur
+            && Self::track_rating_id(&t) == (ty, id.to_string())
+        {
+            self.update_mpris_stats(t);
+        }
+    }
+
+    /// A playlist for MPRIS `ActivePlaylist`: the library entry when known.
+    fn playlist_entry(&self, id: &str, name: &str) -> amlite::mpris::PlaylistEntry {
+        self.mpris_playlists.borrow().iter().find(|p| p.id == id).cloned().unwrap_or_else(|| {
+            amlite::mpris::PlaylistEntry { id: id.to_string(), name: name.to_string(), art_url: String::new() }
+        })
+    }
+
+    pub(super) fn set_mpris_active_playlist(&self, p: Option<amlite::mpris::PlaylistEntry>) {
+        if let Some(m) = self.mpris.borrow().as_ref() {
+            m.set_active_playlist(p);
+        }
     }
 
     /// Repeat mode 0 none / 1 one / 2 all: button, engine and MPRIS `LoopStatus`.

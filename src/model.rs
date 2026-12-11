@@ -18,6 +18,33 @@ pub struct TrackInfo {
     /// Catalog id of a library song (`i.…` ids); empty when `id` is already a catalog id.
     #[serde(default)]
     pub catalog_id: String,
+    /// Position on the album (0 = unknown).
+    #[serde(default)]
+    pub track_number: u32,
+    /// Disc of the album (0 = unknown).
+    #[serde(default)]
+    pub disc_number: u32,
+    #[serde(default)]
+    pub composer: String,
+    /// `YYYY-MM-DD` (or just `YYYY`), empty when unknown.
+    #[serde(default)]
+    pub release_date: String,
+    #[serde(default)]
+    pub explicit: bool,
+    /// Apple audio traits, e.g. `lossless`, `atmos`, `spatial`.
+    #[serde(default)]
+    pub audio_traits: Vec<String>,
+}
+
+fn u(v: &Value, k: &str) -> u32 {
+    v.get(k).and_then(Value::as_u64).unwrap_or(0) as u32
+}
+
+fn strs(v: &Value, k: &str) -> Vec<String> {
+    v.get(k)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|g| g.as_str().map(String::from)).collect())
+        .unwrap_or_default()
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -43,6 +70,12 @@ impl TrackInfo {
             artist_id: s(v, "artistId"),
             album_id: s(v, "albumId"),
             catalog_id: s(v, "catalogId"),
+            track_number: u(v, "trackNumber"),
+            disc_number: u(v, "discNumber"),
+            composer: s(v, "composer"),
+            release_date: s(v, "releaseDate"),
+            explicit: v.get("explicit").and_then(Value::as_bool).unwrap_or(false),
+            audio_traits: strs(v, "audioTraits"),
         }
     }
 
@@ -77,6 +110,12 @@ impl TrackInfo {
                 .filter(|c| *c != s(r, "id"))
                 .unwrap_or_default()
                 .to_string(),
+            track_number: u(&a, "trackNumber"),
+            disc_number: u(&a, "discNumber"),
+            composer: s(&a, "composerName"),
+            release_date: s(&a, "releaseDate"),
+            explicit: a.get("contentRating").and_then(Value::as_str) == Some("explicit"),
+            audio_traits: strs(&a, "audioTraits"),
         }
     }
 

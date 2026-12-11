@@ -167,6 +167,7 @@ impl App {
                     let (t, ids) = (this.clone(), ids.clone());
                     lb.append(&this.track_row(s, move || {
                         t.remember_search(&t.ui.search_entry.text());
+                        t.set_mpris_active_playlist(None);
                         t.engine.send(json!({"cmd": "setQueue", "kind": "songs", "ids": ids, "startIndex": i}))
                     }));
                 }
