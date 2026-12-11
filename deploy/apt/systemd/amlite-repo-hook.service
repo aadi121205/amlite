@@ -1,0 +1,29 @@
+[Unit]
+Description=amlite apt repository: GitHub release webhook (127.0.0.1 only)
+After=network-online.target
+
+[Service]
+User=amlite-repo
+Group=amlite-repo
+LoadCredentialEncrypted=hook-secret:/etc/amlite-repo/hook-secret.cred
+LoadCredentialEncrypted=gpg-pass:/etc/amlite-repo/gpg-pass.cred
+ExecStart=/usr/bin/python3 -I /usr/local/lib/amlite-repo/hook
+Restart=on-failure
+RestartSec=5
+ReadWritePaths=/var/lib/amlite-repo /var/www/repo/apt
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

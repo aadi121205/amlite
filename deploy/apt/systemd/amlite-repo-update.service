@@ -1,0 +1,26 @@
+[Unit]
+Description=Pull the latest amlite release into the apt repository
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=amlite-repo
+Group=amlite-repo
+LoadCredentialEncrypted=gpg-pass:/etc/amlite-repo/gpg-pass.cred
+ExecStart=/usr/local/lib/amlite-repo/update
+ReadWritePaths=/var/lib/amlite-repo /var/www/repo/apt
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+SystemCallFilter=@system-service

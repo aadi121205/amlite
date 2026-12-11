@@ -1,0 +1,54 @@
+# Build the .deb and tarball in a clean Ubuntu 26.04 container and publish them to the GitHub
+# release for the tag. The apt server (repo.aadityabhatia.com) is notified by a webhook on the
+# release and pulls the .deb, verifying it against SHA256SUMS. See deploy/apt/README.md.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:   # manual run: builds and uploads the files as a workflow artifact only
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates gh cargo rustc \
+              libgtk-4-dev libadwaita-1-dev blueprint-compiler libdbus-1-dev pkg-config \
+              dpkg-dev binutils file gzip
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-
+      - name: Unit tests
+        run: cargo test --release
+      - name: Build packages
+        run: |
+          scripts/build-deb.sh
+          scripts/build-tarball.sh
+          scripts/checksums.sh
+      - name: Publish to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.deb dist/*.tar.gz dist/SHA256SUMS --clobber
+          else
+            gh release create "$tag" dist/*.deb dist/*.tar.gz dist/SHA256SUMS --title "amlite ${tag#v}" --generate-notes
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          name: packages
+          path: dist/*

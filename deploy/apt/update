@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Pull the latest amlite GitHub release into the signed apt repository.
+# Runs as the unprivileged `amlite-repo` user (systemd unit amlite-repo-update, or the webhook).
+# Idempotent: does nothing when the release's .deb is already published.
+set -euo pipefail
+umask 022
+GH_REPO=${AMLITE_GH_REPO:-aadi121205/amlite}
+BASE=/var/lib/amlite-repo
+export GNUPGHOME=$BASE/gnupg
+: "${CREDENTIALS_DIRECTORY:?run under systemd (needs the gpg-pass credential)}"
+
+exec 9>"$BASE/lock"
+flock -w 600 9
+tmp=$(mktemp -d "$BASE/tmp.XXXXXX")
+cleanup() { rm -rf "$tmp"; gpgconf --kill gpg-agent 2>/dev/null || true; }
+trap cleanup EXIT
+
+fetch() { curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 180 --retry 3 "$@"; }
+
+rel=$(fetch -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GH_REPO/releases/latest")
+tag=$(jq -r '.tag_name' <<<"$rel")
+deb_url=$(jq -r '[.assets[] | select(.name | test("^amlite_[0-9][A-Za-z0-9.+~-]*_amd64\\.deb$"))][0].browser_download_url // empty' <<<"$rel")
+sums_url=$(jq -r '[.assets[] | select(.name == "SHA256SUMS")][0].browser_download_url // empty' <<<"$rel")
+if [ -z "$deb_url" ]; then echo "release $tag has no amd64 .deb yet"; exit 0; fi
+
+name=$(basename "$deb_url")
+fetch --max-filesize 209715200 -o "$tmp/$name" -L "$deb_url"
+sha=$(sha256sum "$tmp/$name" | cut -d' ' -f1)
+if [ "$sha" = "$(cat "$BASE/last.sha256" 2>/dev/null || true)" ]; then
+  echo "up to date ($tag)"; exit 0
+fi
+
+if [ -n "$sums_url" ]; then
+  fetch -o "$tmp/SHA256SUMS" -L "$sums_url"
+  want=$(awk -v n="$name" '$2 == n || $2 == "*" n {print $1}' "$tmp/SHA256SUMS")
+  [ "$want" = "$sha" ] || { echo "CHECKSUM MISMATCH for $name: refusing to publish" >&2; exit 1; }
+  echo "SHA256SUMS verified"
+else
+  echo "warning: release $tag has no SHA256SUMS; relying on TLS to GitHub only" >&2
+fi
+
+pkg=$(dpkg-deb -f "$tmp/$name" Package); ver=$(dpkg-deb -f "$tmp/$name" Version); arch=$(dpkg-deb -f "$tmp/$name" Architecture)
+[ "$pkg" = amlite ] && [ "$arch" = amd64 ] || { echo "unexpected package $pkg/$arch" >&2; exit 1; }
+
+if ! reprepro -b "$BASE" --silent includedeb stable "$tmp/$name" 2>"$tmp/err"; then
+  # Same version re-uploaded with different content: replace it.
+  reprepro -b "$BASE" --silent remove stable amlite
+  reprepro -b "$BASE" --silent includedeb stable "$tmp/$name"
+fi
+
+# reprepro leaves the metadata unsigned: sign Release (InRelease + Release.gpg).
+fpr=$(cat "$BASE/fingerprint")
+dist=/var/www/repo/apt/dists/stable
+sign=(gpg --batch --yes --pinentry-mode loopback --passphrase-file "$CREDENTIALS_DIRECTORY/gpg-pass" --local-user "$fpr")
+"${sign[@]}" --clearsign -o "$dist/InRelease.new" "$dist/Release"
+"${sign[@]}" --armor --detach-sign -o "$dist/Release.gpg.new" "$dist/Release"
+mv -f "$dist/InRelease.new" "$dist/InRelease"
+mv -f "$dist/Release.gpg.new" "$dist/Release.gpg"
+
+echo "$sha" > "$BASE/last.sha256"
+echo "published amlite $ver ($tag)"

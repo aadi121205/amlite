@@ -85,6 +85,24 @@ modules). Prebuilt `.deb` files are attached to the
 sudo apt install ./amlite_0.1.4_amd64.deb
 ```
 
+### Install from the apt repository
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://repo.aadityabhatia.com/apt/amlite.gpg -o /etc/apt/keyrings/amlite.gpg
+sudo tee /etc/apt/sources.list.d/amlite.sources >/dev/null <<'SRC'
+Types: deb
+URIs: https://repo.aadityabhatia.com/apt
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/amlite.gpg
+SRC
+sudo apt update && sudo apt install amlite     # later: sudo apt upgrade
+```
+
+The repository is signed (key `812D 2163 8D80 E985 BD04 3E99 5656 25AE 7750 2805`) and served over HTTPS;
+how it is built and deployed is described in `deploy/apt/README.md`.
+
 ### Portable binary
 
 Each release also has `amlite-<ver>-x86_64-linux.tar.gz`, a prebuilt binary plus the

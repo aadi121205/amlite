@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""GitHub webhook receiver: on a `release` event for the amlite repo, refresh the apt repo.
+
+Listens on 127.0.0.1 only (nginx terminates TLS and proxies /apt-hook here). Every request must
+carry a valid X-Hub-Signature-256 HMAC of the body; anything else is rejected before any work.
+The update script is idempotent and serialised with a lock, so replays and duplicates are harmless.
+"""
+import hashlib, hmac, json, os, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+REPO = os.environ.get("AMLITE_GH_REPO", "aadi121205/amlite")
+PORT = int(os.environ.get("AMLITE_HOOK_PORT", "3040"))
+UPDATE = "/usr/local/lib/amlite-repo/update"
+CREDS = os.environ["CREDENTIALS_DIRECTORY"]
+SECRET = open(os.path.join(CREDS, "hook-secret"), "rb").read().strip()
+MAX_BODY = 1 << 20
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def run_update():
+    # A release is created first and its assets arrive moments later, so refresh again after a pause.
+    for delay in (0, 60):
+        time.sleep(delay)
+        try:
+            r = subprocess.run([UPDATE], capture_output=True, text=True, timeout=900)
+            log(f"update rc={r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}")
+        except Exception as e:  # noqa: BLE001
+            log(f"update failed: {e}")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "amlite-hook"
+    sys_version = ""
+
+    def log_message(self, *a):  # keep the journal quiet; we log decisions ourselves
+        pass
+
+    def reply(self, code, body=b""):
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/apt-hook":
+            return self.reply(404)
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self.reply(411)
+        if n < 0 or n > MAX_BODY:
+            return self.reply(413)
+        body = self.rfile.read(n)
+        want = "sha256=" + hmac.new(SECRET, body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(want, self.headers.get("X-Hub-Signature-256", "")):
+            log("rejected: bad signature")
+            return self.reply(401)
+        event = self.headers.get("X-GitHub-Event", "")
+        if event == "ping":
+            return self.reply(200, b"pong")
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return self.reply(400)
+        if event == "release" and data.get("repository", {}).get("full_name") == REPO \
+                and data.get("action") in ("published", "released", "created", "edited"):
+            log(f"release {data.get('action')}: refreshing")
+            threading.Thread(target=run_update, daemon=True).start()
+            return self.reply(202)
+        return self.reply(204)
+
+    def do_GET(self):
+        self.reply(405)
+
+
+if __name__ == "__main__":
+    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    log(f"listening on 127.0.0.1:{PORT}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        sys.exit(0)
