@@ -7,7 +7,7 @@ There's no Electron and no visible browser. The UI is fully native, and only a s
 windowless web engine handles Apple's DRM-protected audio.
 
 > [!WARNING]
-> **Beta release (0.1.3).** amlite is beta software: expect bugs, rough edges and
+> **Beta release (0.1.4).** amlite is beta software: expect bugs, rough edges and
 > changes between versions. Please [report issues](https://github.com/aadi121205/amlite/issues).
 
 > **Status:** early but usable day to day. Sign-in, library, search, playback, lyrics,
@@ -60,6 +60,9 @@ windowless web engine handles Apple's DRM-protected audio.
   - Live synced lyric lines, with word timing, are pushed to the
     [Dynamic Music Pill](https://extensions.gnome.org/) extension via its
     `org.gnome.Shell.TrayLyric` interface.
+    If your GNOME accent colour changes with each song, that comes from the extension's
+    "Sync GNOME Shell Accent Color" option, not from amlite. Turn it off with
+    `gsettings --schemadir ~/.local/share/gnome-shell/extensions/dynamic-music-pill@andbal/schemas set org.gnome.shell.extensions.dynamic-music-pill sync-accent-color false`.
   - Discord Rich Presence (needs your own Discord application id).
   - Last.fm scrobbling ("now playing" and scrobbles).
 - **Light on memory.** About 230 MB in total (UI ~32 MB, engine ~200 MB), measured
@@ -79,7 +82,7 @@ modules). Prebuilt `.deb` files are attached to the
 [GitHub releases](https://github.com/aadi121205/amlite/releases):
 
 ```sh
-sudo apt install ./amlite_0.1.3_amd64.deb
+sudo apt install ./amlite_0.1.4_amd64.deb
 ```
 
 ### Portable binary
@@ -88,9 +91,9 @@ Each release also has `amlite-<ver>-x86_64-linux.tar.gz`, a prebuilt binary plus
 engine. It needs GTK4 >= 4.18, libadwaita >= 1.7 and python3 with PySide6 QtWebEngine.
 
 ```sh
-tar xzf amlite-0.1.3-x86_64-linux.tar.gz
-amlite-0.1.3-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
-amlite-0.1.3-x86_64-linux/install.sh --uninstall
+tar xzf amlite-0.1.4-x86_64-linux.tar.gz
+amlite-0.1.4-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
+amlite-0.1.4-x86_64-linux/install.sh --uninstall
 ```
 
 **Widevine:** the engine needs the Widevine CDM for DRM playback. Installing Google
@@ -141,7 +144,7 @@ Settings are in the app (menu → **Settings**, or Ctrl+,) and in `~/.config/aml
 | `[playback]` | `autoplay` | `off` \| `apple` \| `mix` |
 | | `quality` | `high` (256 kbps) \| `standard` (64 kbps) |
 | | `crossfade` | Seconds of fade-out/fade-in between songs, `0` = off, max `12` (default `6`) |
-| `[ui]` | `artwork_accent` | Tint the accent colour with the playing song's artwork (default `true`) |
+| `[ui]` | `artwork_accent` | Tint amlite's own accent colour with the playing song's artwork (default `true`). Without it, amlite uses GNOME's accent. amlite only reads GNOME's accent and never changes it |
 | | `low_memory` | Software (cairo) rendering: ~50–100 MB less RAM, slightly more CPU (default `true`) |
 | `[discord]` | `enabled`, `client_id` | Rich presence |
 | `[lastfm]` | `enabled`, `api_key`, `api_secret`, `username` | Scrobbling. The password is asked once in Settings and never stored |
