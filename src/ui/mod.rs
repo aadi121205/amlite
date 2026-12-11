@@ -21,6 +21,7 @@ mod controls;
 mod library;
 mod nowplaying;
 mod pages;
+mod remote;
 mod search;
 
 /// Re-renders a page (the back button's history): pages are refilled in place, so going
@@ -561,6 +562,7 @@ impl App {
         add_action("shortcuts", Box::new(move || t.show_shortcuts()));
         app.set_accels_for_action("app.shortcuts", &["<Control>question"]);
         self.add_sleep_action(app);
+        self.add_cli_action(app);
         self.connect_shortcuts();
         self.install_accent_provider();
         app.set_accels_for_action("app.settings", &["<Control>comma"]);

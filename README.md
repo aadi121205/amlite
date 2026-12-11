@@ -100,6 +100,31 @@ amlite-0.1.4-x86_64-linux/install.sh --uninstall
 Chrome provides it, and amlite also finds Cider's copy. Otherwise set
 `[engine].widevine_path`.
 
+## Command line
+
+amlite can be controlled from a terminal. The commands talk to the running app over D-Bus
+(MPRIS plus one amlite action), so they are instant and need no window or display of their own.
+There is no sign-in command: sign in once in the app.
+
+```sh
+amlite --version                 # amlite 0.1.4
+amlite shuffle-recent            # shuffle your 10 most recently added songs
+amlite shuffle-recent 25
+amlite play recent-added -n 10 --shuffle
+amlite play recent-played -n 5
+amlite play playlist "Road Trip" --shuffle
+amlite play | pause | toggle | stop | next | prev
+amlite seek 90 | +15 | -30       # absolute or relative, in seconds
+amlite volume [0-100 | +N | -N]
+amlite shuffle [on|off|toggle]   amlite repeat [off|one|all|toggle]
+amlite status [--json]           # what is playing
+amlite queue
+amlite open | quit
+```
+
+`play ...` and `shuffle-recent` start amlite if it is not running. `amlite --help` lists
+everything, and `man amlite` has the full guide (installed by the `.deb` and the tarball's `install.sh`). Exit status: 0 ok, 1 amlite not reachable or the request failed, 2 bad usage.
+
 ## Build from source
 
 Build dependencies:

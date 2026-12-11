@@ -1,0 +1,161 @@
+.TH AMLITE 1 "December 2026" "amlite 0.1.4" "User Commands"
+.SH NAME
+amlite \- lightweight Apple Music client for Linux, and its command-line remote control
+.SH SYNOPSIS
+.B amlite
+.br
+.B amlite
+.RB [ \-\-mock ]
+.br
+.B amlite
+.I command
+.RI [ args ]
+.br
+.B amlite
+.RB ( \-\-version | \-V | \-\-help | \-h )
+.SH DESCRIPTION
+Run with no arguments, \fBamlite\fR opens the GTK4/libadwaita Apple Music client.
+Playback runs in a small windowless QtWebEngine process (MusicKit JS with the system Widevine CDM).
+.PP
+Run with a \fIcommand\fR, \fBamlite\fR acts as a remote control for an amlite that is already
+running. It talks to the running app over the D-Bus session bus (the MPRIS interface that
+media keys use, plus one amlite-specific action), so it is instant and needs no window or
+display of its own.
+.PP
+There is no sign-in command: sign in once in the app. Settings live in
+\fI~/.config/amlite/config.toml\fR.
+.SH PLAYBACK COMMANDS
+.TP
+.B play
+Resume playback.
+.TP
+\fBplay recent-added\fR [\fB\-n\fR \fIN\fR] [\fB\-s\fR]
+Play your \fIN\fR most recently added library songs, newest first (default 10).
+.TP
+\fBplay recent-played\fR [\fB\-n\fR \fIN\fR] [\fB\-s\fR]
+Play your \fIN\fR most recently played songs (default 10; Apple returns at most 30).
+.TP
+\fBplay playlist\fR \fINAME\fR [\fB\-s\fR]
+Play a library playlist. The name is matched without regard to case: an exact match wins,
+otherwise the first playlist whose name contains \fINAME\fR.
+.TP
+\fBshuffle\-recent\fR [\fIN\fR]
+Shorthand for \fBplay recent\-added \-n\fR \fIN\fR \fB\-\-shuffle\fR. Shuffles your \fIN\fR most
+recently added songs (default 10).
+.TP
+.B pause
+.TQ
+.B toggle
+.TQ
+.B stop
+.TQ
+.B next
+.TQ
+.B prev
+Transport controls. \fBskip\fR and \fBprevious\fR/\fBback\fR are accepted as aliases.
+.TP
+\fBseek\fR \fISECONDS\fR
+Jump to a position in the current song. With a leading \fB+\fR or \fB\-\fR (\fBseek +15\fR,
+\fBseek \-30\fR) the jump is relative to the current position.
+.TP
+\fBvolume\fR [\fB0\-100\fR | \fB+\fIN\fR | \fB\-\fIN\fR]
+Show or set the volume in percent.
+.TP
+\fBshuffle\fR [\fBon\fR|\fBoff\fR|\fBtoggle\fR]
+Show or set shuffle.
+.TP
+\fBrepeat\fR [\fBoff\fR|\fBone\fR|\fBall\fR|\fBtoggle\fR]
+Show or set repeat. \fBtoggle\fR cycles off, all, one.
+.PP
+\fBplay\fR with a source and \fBshuffle\-recent\fR start amlite if it is not running, wait until
+its playback engine is ready (up to 40 seconds), then send the request. If something goes
+wrong (not signed in, no such playlist) amlite shows the reason in its own window.
+.SH INFORMATION COMMANDS
+.TP
+\fBstatus\fR [\fB\-\-json\fR]
+Show what is playing, the position, volume, shuffle and repeat. With \fB\-\-json\fR the output is
+one JSON object with the keys \fIstate\fR, \fItitle\fR, \fIartist\fR, \fIalbum\fR, \fIposition\fR and
+\fIlength\fR (seconds), \fIvolume\fR (percent), \fIshuffle\fR and \fIrepeat\fR.
+\fBnow\fR and \fBcurrent\fR are aliases.
+.TP
+.B queue
+List the play queue, marking the current song with \fB>\fR.
+.TP
+.B open
+Show the window, starting amlite if needed. Aliases: \fBraise\fR, \fBshow\fR.
+.TP
+.B quit
+Quit the running amlite.
+.TP
+.BR \-\-version ", " \-V
+Print the version (\fBamlite 0.1.4\fR) and exit.
+.TP
+.BR \-\-help ", " \-h
+Print a command summary and exit.
+.SH OPTIONS
+These apply to \fBplay\fR:
+.TP
+.BR \-n ", " \-\-count " \fIN\fR"
+How many songs, from 1 to 100.
+.TP
+.BR \-s ", " \-\-shuffle
+Shuffle the songs.
+.PP
+For the GUI only:
+.TP
+.B \-\-mock
+Use a fake offline engine with sample data (no Apple account needed), for testing.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+amlite is not running (for commands that need it) or the request failed.
+.TP
+.B 2
+Bad usage: unknown command or invalid argument.
+.SH EXAMPLES
+Shuffle your ten newest songs:
+.PP
+.RS
+.nf
+amlite shuffle\-recent
+.fi
+.RE
+.PP
+Play your last five added songs in order, then skip one and turn the volume down:
+.PP
+.RS
+.nf
+amlite play recent\-added \-n 5
+amlite next
+amlite volume \-10
+.fi
+.RE
+.PP
+Use the current song in a script:
+.PP
+.RS
+.nf
+amlite status \-\-json | jq \-r '.artist + " \- " + .title'
+.fi
+.RE
+.SH ENVIRONMENT
+.TP
+.B AMLITE_MOCK
+Same as \fB\-\-mock\fR; inherited by an app started from the command line.
+.TP
+.B AMLITE_ENGINE
+Path to an alternative \fIengine.py\fR.
+.SH FILES
+.TP
+.I ~/.config/amlite/config.toml
+Settings.
+.TP
+.I ~/.local/share/amlite/
+Sign-in session, play history and last queue.
+.SH SEE ALSO
+Project page and documentation: \fIhttps://github.com/aadi121205/amlite\fR
+.SH LICENSE
+GPL-3.0-or-later.

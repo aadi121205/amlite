@@ -3,6 +3,7 @@
 //! This library crate holds the non-UI building blocks; the GTK binary
 //! (`src/main.rs`) wires them together. See `docs/ARCHITECTURE.md`.
 
+pub mod cli;
 pub mod config;
 pub mod discord;
 pub mod history;

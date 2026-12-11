@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build a portable binary release: dist/amlite-<version>-<arch>-linux.tar.gz
-# Layout: bin/amlite, share/amlite/engine/engine.py, desktop file, icon, install.sh.
+# Layout: bin/amlite, share/man/man1/amlite.1, share/amlite/engine/engine.py, desktop file, icon, install.sh.
 # The binary finds the engine at ../share/amlite/engine/engine.py, so the tree can be
 # installed under any prefix (default ~/.local) or run in place.
 # Usage: scripts/build-tarball.sh   (builds the release binary first)
@@ -18,6 +18,7 @@ strip --strip-unneeded "$D/bin/amlite"
 install -Dm644 engine/engine.py             "$D/share/amlite/engine/engine.py"
 install -Dm644 data/amlite.desktop          "$D/share/applications/amlite.desktop"
 install -Dm644 data/icons/amlite.svg        "$D/share/icons/hicolor/scalable/apps/amlite.svg"
+install -Dm644 data/amlite.1             "$D/share/man/man1/amlite.1"
 install -Dm644 README.md LICENSE            -t "$D/"
 cat > "$D/install.sh" <<'INST'
 #!/usr/bin/env bash
@@ -31,7 +32,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
 FILES=(bin/amlite share/amlite/engine/engine.py share/applications/amlite.desktop
-       share/icons/hicolor/scalable/apps/amlite.svg)
+       share/icons/hicolor/scalable/apps/amlite.svg share/man/man1/amlite.1)
 if [ "${1:-}" = --uninstall ]; then
   for f in "${FILES[@]}"; do rm -f "$PREFIX/$f"; done
   rmdir "$PREFIX/share/amlite/engine" "$PREFIX/share/amlite" 2>/dev/null || true

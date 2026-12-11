@@ -199,3 +199,15 @@
 - [x] User completes a real Apple ID sign-in and plays a song (first real DRM playback test)
 - [x] Packaging (.deb, install script, release)
 - [ ] Real-world feedback from the user
+
+## 2026-12-12
+
+### Done (CLI, part of 0.1.4)
+- [x] `amlite <command>` controls a running instance from a terminal (no sign-in command by design)
+  - `src/cli.rs` (lib, pure): parser and status formatting, 20 unit tests
+  - `src/ctl.rs` (bin): gio D-Bus client, no GTK init and no display needed
+  - Transport and info go through MPRIS; "play recent-added/recent-played/playlist" goes through the app's `cli-play` GAction `(ssub)`, handled in `src/ui/remote.rs`
+  - `--version`, `play`, `shuffle-recent [N]`, `pause`/`toggle`/`stop`/`next`/`prev`, `seek`, `volume`, `shuffle`, `repeat`, `status [--json]`, `queue`, `open`, `quit`
+  - `play ...` auto-starts the app and retries until the engine is ready (up to 40 s)
+  - Verified end to end in a private D-Bus session + headless mutter with the mock engine
+  - Bugs the e2e run caught: double-boxed variants in `Properties.Set` and the action parameter; `println!` panicking on a closed pipe

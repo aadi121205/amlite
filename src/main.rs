@@ -1,5 +1,6 @@
 mod art;
 mod autoplay;
+mod ctl;
 mod engine;
 mod integrations;
 mod tour;
@@ -14,6 +15,12 @@ use gtk::{gdk, gio};
 const APP_ID: &str = "io.github.amlite.Amlite";
 
 fn main() -> gtk::glib::ExitCode {
+    // Command-line mode (`amlite play ...`, `--version`): a small D-Bus client, no window.
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if amlite::cli::is_cli(&cli_args) {
+        return gtk::glib::ExitCode::from(ctl::run(&cli_args));
+    }
+
     gio::resources_register_include!("amlite.gresource").expect("register resources");
 
     // `--mock` runs the engine with fake data (no Apple account needed) for UI testing.
