@@ -1232,6 +1232,14 @@ STUB_MUSICKIT = r"""
     },
     async pause() { this._state(PS.paused); },
     async stop() { this._state(PS.stopped); },
+    async playLater(o) {  // like MusicKit: one unresolvable id rejects the whole batch
+      const bad = o.songs.filter((id) => id.startsWith('bad'));
+      if (bad.length) {
+        const err = new Error('One or more items could not be resolved: ' + bad.join(', '));
+        err.errorCode = 'NOT_FOUND'; throw err;
+      }
+      this.queue.spliceQueueItems(this.queue.length, 0, o.songs.map((id) => ({item: this._song(id), isAutoplay: false})));
+    },
     async seekToTime(t) { this.currentPlaybackTime = t; this._emit('playbackTimeDidChange'); },
     async skipToNextItem() { if (this.queue.position + 1 < this.queue.items.length) this._go(this.queue.position + 1); },
     async changeToMediaAtIndex(i) { this._go(i); },
@@ -1364,6 +1372,25 @@ def stub_engine(tmp, crossfade=0):
     e = Engine([], env=env)
     e.wait_event("ready", timeout=60)
     return e
+
+
+def test_real_unavailable_ids():
+    """playLater: ids Apple can't resolve are left out instead of rejecting the whole batch."""
+    tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
+    try:
+        e = stub_engine(tmp)
+        try:
+            ids = lambda: [x["id"] for x in e.ok("getQueue")["items"]]
+            e.ok("setQueue", kind="songs", ids=["a"], startIndex=0)
+            e.ok("playLater", ids=["b", "bad1", "c", "bad2"])
+            check(ids() == ["a", "b", "c"], "available ids added: %r" % ids())
+            r = e.request("playLater", ids=["bad1"])
+            check(not r["ok"] and "could not be resolved" in r["error"], "nothing available is an error: %r" % r)
+            check(ids() == ["a", "b", "c"], "queue unchanged: %r" % ids())
+        finally:
+            e.kill()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_real_queue_stub():
@@ -1736,7 +1763,7 @@ TESTS = [test_token_signing, test_web_token_extract, test_session_file, test_cro
          test_mock_crossfade_unit, test_mock_crossfade, test_mock_browse_api, test_mock_queue_edit,
          test_mock_station_and_resume, test_mock_artist_api, test_mock_library_writes_ratings,
          test_mock_search_radio_foryou, test_mock_eof_exits,
-         test_real_no_token, test_real_crossfade_stub, test_real_queue_stub, test_real_musickit_internals,
+         test_real_no_token, test_real_crossfade_stub, test_real_unavailable_ids, test_real_queue_stub, test_real_musickit_internals,
          test_real_invalid_token]
 
 

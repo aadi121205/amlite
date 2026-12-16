@@ -855,6 +855,21 @@ function wire() {
 }
 
 // ---- commands -------------------------------------------------------------
+// Apple rejects a whole batch when one id in it can't be resolved (withdrawn, not sold in
+// this storefront): drop the ids its error names and add the rest.
+async function addToQueue(method, list) {
+  for (;;) {
+    try { await music[method]({songs: list}); return; }
+    catch (e) {
+      const m = /could not be resolved:(.*)/.exec(errMsg(e));
+      const bad = new Set(m ? m[1].split(/[\s,]+/) : []);
+      const rest = list.filter((id) => !bad.has(id));
+      if (!rest.length || rest.length === list.length) throw e;
+      log(method + ': left out unavailable ' + list.filter((id) => bad.has(id)).join(', '));
+      list = rest;
+    }
+  }
+}
 function ids(req) {
   const v = req.ids;
   if (!Array.isArray(v) || !v.length) throw new Error('ids must be a non-empty array');
@@ -1073,8 +1088,8 @@ async function dispatch(req) {
       if (s === 0) resetFade(); else scheduleFade();
       return {seconds: s};
     }
-    case 'playNext': await music.playNext({songs: ids(req)}); return {};
-    case 'playLater': await music.playLater({songs: ids(req)}); return {};
+    case 'playNext': await addToQueue('playNext', ids(req)); return {};
+    case 'playLater': await addToQueue('playLater', ids(req)); return {};
     case 'changeToIndex':
       if (!Number.isInteger(req.index)) throw new Error('index must be an integer');
       holdFade();
