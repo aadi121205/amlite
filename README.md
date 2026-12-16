@@ -7,7 +7,7 @@ There's no Electron and no visible browser. The UI is fully native, and only a s
 windowless web engine handles Apple's DRM-protected audio.
 
 > [!WARNING]
-> **Beta release (0.1.4).** amlite is beta software: expect bugs, rough edges and
+> **Beta release (0.1.5).** amlite is beta software: expect bugs, rough edges and
 > changes between versions. Please [report issues](https://github.com/aadi121205/amlite/issues).
 
 > **Status:** early but usable day to day. Sign-in, library, search, playback, lyrics,
@@ -35,7 +35,8 @@ windowless web engine handles Apple's DRM-protected audio.
   word-by-word lyrics, and a mini player.
 - **Up Next** in its own side panel (toggle it from the play bar): drag to reorder,
   remove songs, clear; play next / play later, shuffle, repeat.
-- **Crossfade:** the end of a song fades out and the next fades in (0–12 s, default 6).
+- **Mixing:** the end of a song overlaps the start of the next (0–12 s, default 6). Consecutive
+  album tracks stay gapless. See [docs/MIXING.md](docs/MIXING.md).
 - **Synced lyrics** in their own side panel, from Apple, with [LRCLIB](https://lrclib.net)
   as a fallback. The current line is highlighted, and clicking a line seeks to it.
 - **Sleep timer** (15 min – 1 h, or the end of the current song) and **resume**: the last
@@ -82,7 +83,7 @@ modules). Prebuilt `.deb` files are attached to the
 [GitHub releases](https://github.com/aadi121205/amlite/releases):
 
 ```sh
-sudo apt install ./amlite_0.1.4_amd64.deb
+sudo apt install ./amlite_0.1.5_amd64.deb
 ```
 
 ### Install from the apt repository
@@ -106,15 +107,25 @@ how it is built and deployed is described in `deploy/apt/README.md`.
 Every release ships a `SHA256SUMS` file. To check a manual download:
 `sha256sum -c --ignore-missing SHA256SUMS`.
 
+### Fedora and Arch Linux
+
+Each release also has an `.rpm` (built on Fedora) and an Arch package. They are built and
+install-tested in clean containers, but playback has only been tested on Ubuntu.
+
+```sh
+sudo dnf install ./amlite-0.1.5-1.fc*.x86_64.rpm         # Fedora
+sudo pacman -U amlite-0.1.5-1-x86_64.pkg.tar.zst         # Arch
+```
+
 ### Portable binary
 
 Each release also has `amlite-<ver>-x86_64-linux.tar.gz`, a prebuilt binary plus the
 engine. It needs GTK4 >= 4.18, libadwaita >= 1.7 and python3 with PySide6 QtWebEngine.
 
 ```sh
-tar xzf amlite-0.1.4-x86_64-linux.tar.gz
-amlite-0.1.4-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
-amlite-0.1.4-x86_64-linux/install.sh --uninstall
+tar xzf amlite-0.1.5-x86_64-linux.tar.gz
+amlite-0.1.5-x86_64-linux/install.sh          # installs to ~/.local (PREFIX=... to change)
+amlite-0.1.5-x86_64-linux/install.sh --uninstall
 ```
 
 **Widevine:** the engine needs the Widevine CDM for DRM playback. Installing Google
@@ -128,7 +139,7 @@ amlite can be controlled from a terminal. The commands talk to the running app o
 There is no sign-in command: sign in once in the app.
 
 ```sh
-amlite --version                 # amlite 0.1.4
+amlite --version                 # amlite 0.1.5
 amlite shuffle-recent            # shuffle your 10 most recently added songs
 amlite shuffle-recent 25
 amlite play recent-added -n 10 --shuffle
@@ -190,7 +201,7 @@ Settings are in the app (menu → **Settings**, or Ctrl+,) and in `~/.config/aml
 | | `developer_token` / `team_id` + `key_id` + `private_key_path` | Use your own MusicKit developer token, or sign one from your Apple Developer `.p8` key |
 | `[playback]` | `autoplay` | `off` \| `apple` \| `mix` |
 | | `quality` | `high` (256 kbps) \| `standard` (64 kbps) |
-| | `crossfade` | Seconds of fade-out/fade-in between songs, `0` = off, max `12` (default `6`) |
+| | `crossfade` | Seconds over which songs are mixed into each other, `0` = off, max `12` (default `6`) |
 | `[ui]` | `artwork_accent` | Tint amlite's own accent colour with the playing song's artwork (default `true`). Without it, amlite uses GNOME's accent. amlite only reads GNOME's accent and never changes it |
 | | `low_memory` | Software (cairo) rendering: ~50–100 MB less RAM, slightly more CPU (default `true`) |
 | `[discord]` | `enabled`, `client_id` | Rich presence |
