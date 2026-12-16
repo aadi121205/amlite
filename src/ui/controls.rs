@@ -133,12 +133,21 @@ impl App {
                 self.toast(&format!("Playback will stop in {m} minutes"));
             }
         }
+        self.send_stop_after_current();
+    }
+
+    /// "End of song" must also stop the engine from mixing into the next one.
+    pub(super) fn send_stop_after_current(&self) {
+        if self.engine_ready.get() && !self.needs_token.get() {
+            self.engine.send(json!({"cmd": "setStopAfterCurrent", "on": self.sleep_end_of_song.get()}));
+        }
     }
 
     /// The timer ran out (or the song ended): pause, reset the menu to Off.
     pub(super) fn sleep_fired(self: &Rc<Self>) {
         self.sleep_end_of_song.set(false);
         self.engine.send(json!({"cmd": "pause"}));
+        self.send_stop_after_current();
         if let Some(a) = self.ui.window.application().and_then(|a| a.lookup_action("sleep")).and_downcast::<gio::SimpleAction>() {
             a.set_state(&"off".to_variant());
         }

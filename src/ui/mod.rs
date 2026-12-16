@@ -902,6 +902,7 @@ impl App {
                     if ev["crossfade"].as_f64().is_none_or(|v| (v - cf).abs() > 0.01) {
                         self.engine.send(json!({"cmd": "setCrossfade", "seconds": cf}));
                     }
+                    self.send_stop_after_current(); // a restarted engine must still know
                 }
                 let authorized = ev["authorized"].as_bool().unwrap_or(false);
                 if !self.needs_token.get() {
