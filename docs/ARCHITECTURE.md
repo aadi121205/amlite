@@ -94,6 +94,7 @@ e.g. `GET /v1/me/ratings/songs/{id}` of an unrated song.
 | `setAutoplay` | `on` (bool) — MusicKit's own autoplay ("apple" mode) | `{}` |
 | `setQuality` | `quality`: `high` (256 kbps) \| `standard` (64 kbps) — sets `music.bitrate`; applies from the next item | `{"quality":...}` |
 | `setCrossfade` | `seconds` (number; clamped to 0–12, 0 = off; non-numbers → `ok:false`) | `{"seconds":<applied>}` |
+| `setStopAfterCurrent` | `on` (bool) — sleep timer "end of song": don't mix into the next song | `{}` |
 | `setRepeat` | `mode` 0 none / 1 one / 2 all | `{}` |
 | `setShuffle` | `on` | `{}` |
 | `getQueue` | – | `{"position":int,"items":[Item]}` |
@@ -198,8 +199,10 @@ Clarifications of the protocol above (additive, no semantic changes):
   as preference enums and never select a stream, so the web player can't do Lossless or Dolby Atmos.
   Verified 2026-12-11 (sandbox, signed out, MusicKit 3.2646.0): `configure` with 64 → `music.bitrate`
   64, `setQuality high` → 256 and back.
-- **Crossfade** (`[playback].crossfade` = N s, `setCrossfade`): MusicKit JS has a single player, so
-  there is no overlap: the last min(N, duration/3) s of a track fade out, and after an *automatic*
+- **Mixing** (`[playback].crossfade` = N s, `setCrossfade`): a second MusicKit instance plays the
+  last min(N, duration/8) s of the outgoing song while the main one moves on, so the songs overlap.
+  Design, measurements and limits: [MIXING.md](MIXING.md). The rules below are the **fallback** used
+  whenever mixing isn't possible: the last min(N, duration/3) s of a track fade out, and after an *automatic*
   advance the next item fades in over min(N, 3) s (equal-power curve). The page JS multiplies the
   user's volume onto the `<audio>`/`<video>` elements (MusicKit's `music.volume` reads `element.volume`
   and turns every `volumechange` into `playbackVolumeDidChange`; the engine filters its own writes, so

@@ -30,7 +30,7 @@ widevine_path = ""             # empty = auto-detect (Chrome, Cider, chromium)
 [playback]
 autoplay = "mix"               # "off" | "apple" | "mix"
 quality = "high"               # "high" (256 kbps AAC) | "standard" (64 kbps AAC, data saver)
-crossfade = 6.0                # seconds of fade-out/fade-in between songs, 0 = off (max 12)
+crossfade = 6.0                # seconds of overlap between songs, 0 = off (max 12)
 
 [ui]
 low_memory = true              # software (cairo) rendering: ~50-100 MB less RAM, a bit more CPU

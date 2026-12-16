@@ -1364,6 +1364,96 @@ def test_real_crossfade_stub():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# STUB_MUSICKIT plus what the mixer needs: exact positions on the main player and a second
+# instance (the tail deck) with a fake media element that runs on the wall clock.
+STUB_MIX_MUSICKIT = STUB_MUSICKIT + r"""
+(function () {
+  const main = window.MusicKit.getInstance();
+  const first = window.MusicKit.configure;
+  let real = null;
+  const log = main.mixLog = [];
+  // like a full song: only the start is loaded, and setting currentTime stops at what is
+  const el = {base: 0, at: null, volume: 1, playbackRate: 1, seeking: false, ended: false,
+    readyState: 4, duration: 40, loaded: 5,
+    get buffered() { return {length: 1, start: () => 0, end: () => this.loaded}; },
+    get paused() { return this.at === null; },
+    get currentTime() { return this.base + (this.at === null ? 0 : (performance.now() - this.at) / 1000); },
+    set currentTime(v) { this.base = Math.min(v, this.loaded); if (this.at !== null) this.at = performance.now(); },
+    pause() { this.base = this.currentTime; this.at = null; log.push('tail paused'); }};
+  const tail = {isAuthorized: false, _mediaItemPlayback: {_currentPlayer: {audio: el}},
+    addEventListener() {},
+    async setQueue(o) { log.push('tail load ' + o.song); el.pause(); el.base = 0; el.loaded = 5; },
+    async seekToTime(t) { el.loaded = Math.min(el.duration, t + 30); el.currentTime = t; },
+    async play() { el.at = performance.now(); },
+    async stop() { log.push('tail stopped'); }};
+  const skip = main.skipToNextItem;
+  main.skipToNextItem = async function () { log.push('skip at tail volume ' + el.volume.toFixed(2)); return skip.call(this); };
+  window.MusicKit.enableMultipleInstances = () => {};
+  window.MusicKit.configure = async (o) => {
+    if (real) return tail;
+    real = await first(o);
+    main._mediaItemPlayback._currentPlayer = {audio: {get currentTime() { return main.currentPlaybackTime; }}};
+    return real;
+  };
+  const api = main.api.music;
+  main.api.music = async function (path) {
+    if (path === '/stub/mix') return {data: {log: log, tailVolume: el.volume}};
+    return api.apply(this, arguments);
+  };
+})();
+"""
+
+
+def test_real_mix_stub():
+    """Real page JS against a stub with two instances: the tail deck takes over the end of
+    the song and the main deck skips early; pause stops the tail; off for sleep-at-end."""
+    tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
+    try:
+        env = sandbox_env(tmp, '[apple]\ndeveloper_token = "%s"\nallow_web_token = false\n'
+                               '[playback]\ncrossfade = 4\n' % DUMMY_JWT)
+        src = STUB_MIX_MUSICKIT.replace("const DUR = 8;", "const DUR = 40;")  # mixing needs >= 30 s
+        env["AMLITE_MUSICKIT_URL"] = "data:text/javascript;base64," + base64.b64encode(src.encode()).decode()
+        e = Engine([], env=env)
+        try:
+            e.wait_event("ready", timeout=60)
+
+            def mix_log():
+                return e.ok("api", path="/stub/mix")["log"]
+
+            # sleep timer "end of song": no tail deck
+            e.ok("setStopAfterCurrent", on=True)
+            e.ok("setQueue", kind="songs", ids=["a", "b", "c"], startIndex=0)
+            e.ok("seek", position=30)
+            time.sleep(2)
+            assert mix_log() == [], mix_log()
+            e.ok("setStopAfterCurrent", on=False)
+
+            # normal: lines up, hands over, skips early, tail fades and stops
+            t0 = time.monotonic()
+            e.wait_event("item", timeout=15, pred=lambda ev: ev["item"]["id"] == "b")
+            took = time.monotonic() - t0
+            assert took < 7.5, "next song only started after %.1f s" % took
+            time.sleep(6)
+            log = mix_log()
+            assert "tail load a" in log, log
+            assert "skip at tail volume 1.00" in log, log
+            assert "tail stopped" in log[log.index("skip at tail volume 1.00"):], log
+
+            # pause while the tail is lined up: it is stopped, and nothing skips
+            n = len(mix_log())
+            e.ok("seek", position=28)
+            time.sleep(2.5)
+            e.ok("pause")
+            time.sleep(0.5)
+            log = mix_log()[n:]
+            assert "tail load b" in log and "tail stopped" in log, log
+            assert not any(x.startswith("skip") for x in log), log
+        finally:
+            e.kill()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def stub_engine(tmp, crossfade=0):
     env = sandbox_env(tmp, '[apple]\ndeveloper_token = "%s"\nallow_web_token = false\n'
                            '[playback]\ncrossfade = %s\n' % (DUMMY_JWT, crossfade))
@@ -1763,7 +1853,7 @@ TESTS = [test_token_signing, test_web_token_extract, test_session_file, test_cro
          test_mock_crossfade_unit, test_mock_crossfade, test_mock_browse_api, test_mock_queue_edit,
          test_mock_station_and_resume, test_mock_artist_api, test_mock_library_writes_ratings,
          test_mock_search_radio_foryou, test_mock_eof_exits,
-         test_real_no_token, test_real_crossfade_stub, test_real_unavailable_ids, test_real_queue_stub, test_real_musickit_internals,
+         test_real_no_token, test_real_crossfade_stub, test_real_mix_stub, test_real_unavailable_ids, test_real_queue_stub, test_real_musickit_internals,
          test_real_invalid_token]
 
 

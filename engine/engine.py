@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-ENGINE_VERSION = "0.1.3"
+ENGINE_VERSION = "0.1.5"
 MUSICKIT_URL = "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
 DEFAULT_ORIGIN = "https://amlite.app/"
 
@@ -177,8 +177,9 @@ def playback_quality(cfg):
     return q if q in QUALITY_BITRATE else "high"
 
 
-# [playback].crossfade: seconds of fade-out at the end of a track (and a fade-in of
-# min(N, 3) s at the start of the next one after an automatic advance). 0 = off.
+# [playback].crossfade: seconds over which a track is mixed into the next one (see
+# docs/MIXING.md).  When mixing isn't possible: a fade-out over N s, then a fade-in of
+# min(N, 3) s after an automatic advance.  0 = off.
 CROSSFADE_DEFAULT = 6.0
 CROSSFADE_MAX = 12.0
 FADE_IN_MAX = 3.0
@@ -709,6 +710,7 @@ function applyGain(g, force) {
   fade.gain = g;
   const v = fade.userVol * g;
   for (const el of document.querySelectorAll('audio, video')) {
+    if (el === mix.el) continue;  // the tail deck has its own gain
     try { if (Math.abs(el.volume - v) > 0.0005) el.volume = v; } catch (e) {}
   }
 }
@@ -717,7 +719,7 @@ function applyGain(g, force) {
 const origPlay = HTMLMediaElement.prototype.play;
 HTMLMediaElement.prototype.play = function () {
   try {
-    if (fade.gain !== 1) { const v = fade.userVol * fade.gain; if (Math.abs(this.volume - v) > 0.0005) this.volume = v; }
+    if (fade.gain !== 1 && this !== mix.el) { const v = fade.userVol * fade.gain; if (Math.abs(this.volume - v) > 0.0005) this.volume = v; }
   } catch (e) {}
   return origPlay.apply(this, arguments);
 };
@@ -734,6 +736,7 @@ function holdFade() {  // before a user skip
   fade.holdOff = true;
   clearTimeout(fade.holdTimer);
   fade.holdTimer = setTimeout(() => { fade.holdOff = false; }, 4000);
+  abortMix();
   resetFade();
 }
 function scheduleFade(ms) {
@@ -744,13 +747,15 @@ function scheduleFade(ms) {
 function fadeTick() {
   fade.timer = null;
   if (!music) return;
+  if (mix.stage === 'handover') return;  // waiting for the next song; mixTail drives the rest
   const playing = !!music.isPlaying;
   let gin = 1, gout = 1;
   if (fade.inArmed) {
     if (fade.inStart === null && playing) fade.inStart = performance.now();
-    const span = Math.min(fade.secs, FADE_IN_MAX);
+    const span = mix.stage === 'tail' ? mix.win : Math.min(fade.secs, FADE_IN_MAX);
     const x = fade.inStart === null ? 0 : (span > 0 ? (performance.now() - fade.inStart) / 1000 / span : 1);
-    if (x >= 1) { fade.inArmed = false; fade.inStart = null; } else gin = fadeCurve(x);
+    // while mixing, never fully silent: Chromium parks silent elements on another clock
+    if (x >= 1) { fade.inArmed = false; fade.inStart = null; } else gin = Math.max(MIX_FLOOR, fadeCurve(x));
   }
   const d = num(music.currentPlaybackDuration), t = num(music.currentPlaybackTime);
   const rem = d - t;
@@ -758,12 +763,193 @@ function fadeTick() {
   if (fade.outSpan !== null && (fade.holdOff || fade.secs <= 0 || repeatOne || rem > fade.outSpan + 0.5))
     fade.outSpan = null;  // seeked back out of the window, skipped, or disabled
   const win = Math.min(fade.secs, d / 3);
-  if (fade.outSpan === null && playing && !fade.holdOff && !repeatOne && fade.secs > 0 && d > 0 && t > 0 && rem <= win)
+  const gapless = albumContinues();
+  if (!gapless && playing && !fade.holdOff && !repeatOne && mixStep(d, t)) return;  // handed over
+  if (fade.outSpan === null && playing && !gapless && !fade.holdOff && !repeatOne && fade.secs > 0 && d > 0 && t > 0 && rem <= win)
     fade.outSpan = Math.max(0.05, rem);
   if (fade.outSpan !== null) gout = fadeCurve(Math.max(0, rem) / fade.outSpan);
   applyGain(gin * gout);
-  const busy = fade.inArmed || fade.outSpan !== null || rem < win + 1;
+  const busy = fade.inArmed || fade.outSpan !== null || rem < win + 1 || mix.stage === 'ready';
   scheduleFade(busy ? 50 : 250);
+}
+// ---- mixing -------------------------------------------------------------------
+// A second MusicKit instance, the "tail deck", plays the last seconds of the outgoing
+// song while the main deck (which keeps the queue) moves on to the next one, so the two
+// overlap.  Anything going wrong leaves mix.stage idle/failed and the fade above applies.
+// Stages: idle -> aligning -> ready -> handover -> tail -> idle.  docs/MIXING.md.
+const MIX_LEAD = 15;     // s before the fade point at which the tail deck starts loading
+// Seconds the tail deck has to report ahead of the main deck to be heard in step (measured
+// on the audio output): signed-out previews need a correction, full songs none.
+const PREVIEW_BIAS = 0.045;
+const mixBias = () => (music.isAuthorized ? 0 : PREVIEW_BIAS);
+const MIX_FLOOR = 0.001; // "silent" without Chromium parking the element on a silent sink
+const MIX_MIN_SONG = 30;
+const mix = {
+  stage: 'idle', failedId: null, failures: 0, disabled: false, stopAfterCurrent: false,
+  deck: null, el: null, gen: 0, ops: Promise.resolve(), win: 0, timer: null,
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const playerOf = (m) => m && m._mediaItemPlayback && m._mediaItemPlayback._currentPlayer;
+function elementOf(m) { const p = playerOf(m); return (p && (p.audio || p.mediaElement)) || null; }
+// Exact position in the current song (MusicKit's currentPlaybackTime is whole seconds, and
+// gapless transitions keep appending songs to the same element).
+function exactTime(m) {
+  const p = playerOf(m), el = elementOf(m);
+  if (!el) return null;
+  return el.currentTime - num(p._buffer && p._buffer.currentTimestampOffset);
+}
+function nextItem() { const q = music.queue; return (q && q.nextPlayableItem) || null; }
+function albumContinues() {  // consecutive album tracks stay gapless: no fade, no mix
+  const a = music.nowPlayingItem && music.nowPlayingItem.attributes;
+  const n = nextItem();
+  const b = n && n.attributes;
+  return !!(a && b && a.albumName && a.albumName === b.albumName
+            && (a.discNumber || 1) === (b.discNumber || 1) && a.trackNumber && b.trackNumber === a.trackNumber + 1);
+}
+function mixPossible(d) {
+  const it = music.nowPlayingItem;
+  return !mix.disabled && !mix.stopAfterCurrent && fade.secs > 0 && fade.userVol > 0 && d >= MIX_MIN_SONG
+    && typeof MusicKit.enableMultipleInstances === 'function' && !!it && !/video/i.test(String(it.type))
+    && !!nextItem() && !!elementOf(music);
+}
+// Called from fadeTick while the main deck plays; true = the outgoing song was handed over.
+function mixStep(d, t) {
+  if (mix.stage === 'tail') return false;
+  const win = Math.min(fade.secs, d / 8), rem = d - t;
+  const id = music.nowPlayingItem && music.nowPlayingItem.id;
+  if (mix.stage === 'idle') {
+    if (mix.failedId !== id && rem <= win + MIX_LEAD && rem > win + 3 && mixPossible(d)) prepareMix(win);
+    return false;
+  }
+  if (rem > win + MIX_LEAD + 1 || !mixPossible(d)) { abortMix(); return false; }
+  if (rem > win) return false;
+  if (mix.stage !== 'ready') { failMix('not lined up in time'); return false; }
+  handOver();
+  return true;
+}
+async function tailDeck() {
+  if (!mix.deck) {
+    MusicKit.enableMultipleInstances();
+    const opts = {developerToken: CFG.token, app: {name: 'amlite', build: CFG.build}, suppressErrorDialog: true,
+                  bitrate: music.bitrate};
+    if (CFG.storefront) opts.storefrontId = CFG.storefront;
+    const deck = await withTimeout(MusicKit.configure(opts), 10000, 'second MusicKit instance');
+    if (!deck || deck === music) throw new Error('no second MusicKit instance');
+    deck.addEventListener('mediaPlaybackError', (e) => failMix('tail deck: ' + errMsg(e && (e.error || e)), e));
+    mix.deck = deck;
+  }
+  return mix.deck;
+}
+function prepareMix(win) {
+  const gen = ++mix.gen;
+  const item = music.nowPlayingItem;
+  const pp = item.attributes && item.attributes.playParams;
+  mix.stage = 'aligning';
+  mix.win = win;
+  const check = () => { if (gen !== mix.gen) throw new Error('cancelled'); };
+  mix.ops = mix.ops.then(async () => {
+    check();
+    const deck = await tailDeck();
+    check();
+    if (!!deck.isAuthorized !== !!music.isAuthorized) throw new Error('second instance is not signed in');
+    deck.bitrate = music.bitrate;
+    if ('privateEnabled' in deck) deck.privateEnabled = true;  // don't report the tail as a play
+    deck.autoplayEnabled = false;
+    deck.volume = MIX_FLOOR;
+    await withTimeout(deck.setQueue({song: String((pp && pp.catalogId) || item.id), startPlaying: false}), 8000, 'tail load');
+    check();
+    await withTimeout(deck.play(), 8000, 'tail start');
+    check();
+    const el = elementOf(deck);
+    if (!el || el === elementOf(music)) throw new Error('tail deck has no element of its own');
+    mix.el = el;
+    el.volume = MIX_FLOOR;
+    await align(deck, el, check);
+    mix.stage = 'ready';
+  }).catch((e) => { if (gen === mix.gen) failMix(errMsg(e), e); });
+}
+function loadedAt(el, t) {  // element ready to play at t, with a little more behind it
+  if (el.seeking || el.readyState < 3) return false;
+  for (let i = 0; i < el.buffered.length; i++) {
+    if (el.buffered.start(i) <= t && el.buffered.end(i) >= Math.min(t + 3, el.duration - 0.5)) return true;
+  }
+  return false;
+}
+// Seek the tail deck until it reports mixBias() ahead of the main deck.  Seeking costs some
+// time, so aim a little further (`lead`) and correct by the error that is left.
+async function align(deck, el, check) {
+  // A full song streams in as it plays, and setting the element's time can't go past what
+  // is loaded: let MusicKit seek there first, which fetches that part of the song.
+  const target = exactTime(music) + 1;
+  await withTimeout(deck.seekToTime(target), 8000, 'tail seek');
+  for (let i = 0; !loadedAt(el, target) && i < 60; i++) await sleep(100);
+  check();
+  if (!loadedAt(el, target)) throw new Error('tail did not load');
+  let lead = 0.1;
+  for (let n = 0; n < 5; n++) {
+    const a = exactTime(music), b = exactTime(deck);
+    if (a === null || b === null || !music.isPlaying) throw new Error('playback not running');
+    el.currentTime += a - b + mixBias() + lead;
+    await sleep(200);
+    for (let i = 0; el.seeking && i < 40; i++) await sleep(100);
+    await sleep(500);
+    check();
+    const err = exactTime(music) - exactTime(deck) + mixBias();
+    if (Math.abs(err) < 0.012) return;
+    lead += err;
+  }
+  throw new Error('could not line the decks up');
+}
+function handOver() {
+  const el = mix.el, deck = mix.deck, gen = mix.gen;
+  const err = exactTime(music) - exactTime(deck) + mixBias();
+  if (!(Math.abs(err) < 0.03) || el.paused) { failMix('decks drifted apart'); scheduleFade(); return; }
+  mix.stage = 'handover';
+  log('mixing into the next song (' + mix.win.toFixed(1) + ' s, ' + Math.round(err * 1000) + ' ms)');
+  (async () => {
+    for (let i = 1; i <= 4; i++) {  // ~40 ms swap between two copies of the same audio
+      if (gen !== mix.gen) return;
+      el.volume = Math.max(MIX_FLOOR, fade.userVol * i / 4);
+      applyGain(Math.max(MIX_FLOOR, 1 - i / 4));
+      await sleep(10);
+    }
+    if (gen !== mix.gen) return;
+    mixTail(gen);
+    await withTimeout(music.skipToNextItem(), 10000, 'next song');
+    // the song change never came: give the main deck its volume back
+    setTimeout(() => { if (gen === mix.gen && mix.stage === 'handover') { abortMix(); scheduleFade(); } }, 5000);
+  })().catch((e) => { log('mix: ' + errMsg(e)); abortMix(); resetFade(); });
+}
+function mixTail(gen) {  // fade the outgoing song out over what is left of it
+  const el = mix.el, total = Math.max(0.5, mix.win), start = performance.now();
+  clearInterval(mix.timer);
+  mix.timer = setInterval(() => {
+    if (gen !== mix.gen) return;
+    const x = (performance.now() - start) / 1000 / total;
+    if (x >= 1 || el.ended) {
+      if (mix.stage === 'tail') abortMix(); else el.volume = 0;  // still waiting for the next song
+      return;
+    }
+    el.volume = fade.userVol * fadeCurve(1 - x);
+  }, 50);
+}
+function abortMix() {  // stop the tail deck, whatever it is doing
+  if (mix.stage === 'idle') return;
+  if (mix.stage === 'handover') applyGain(1);  // the main deck was turned down
+  mix.gen++;
+  mix.stage = 'idle';
+  clearInterval(mix.timer);
+  const deck = mix.deck, el = mix.el;
+  if (el) { el.volume = 0; el.pause(); }
+  mix.ops = mix.ops.then(() => deck && withTimeout(deck.stop(), 5000, 'tail stop')).catch((e) => log('mix: ' + errMsg(e)));
+}
+function failMix(why, e) {
+  if (mix.stage === 'idle') return;
+  log('mix: ' + why);
+  mix.failedId = music.nowPlayingItem && music.nowPlayingItem.id;
+  // Apple refusing a second stream, or repeated failures: stop trying until the next start.
+  if (++mix.failures >= 3 || /DEVICE_LIMIT|STREAM_UPSELL/.test(why + ' ' + ((e && e.errorCode) || ''))) mix.disabled = true;
+  abortMix();
 }
 function queueInfo() {
   const q = music && music.queue;
@@ -816,12 +1002,14 @@ function wire() {
       music.seekToTime(t).catch((err) => log('start seek: ' + errMsg(err)));
     }
     sendTime(true);
-    if (name === 'completed' || name === 'stopped') resetFade();
+    if (mix.stage === 'handover') return;  // skipping passes through stopped/loading
+    if (name === 'completed' || name === 'stopped') { abortMix(); resetFade(); }
     else scheduleFade();
   });
   on('playbackTimeDidChange', () => { if (!prepared || music.nowPlayingItem) sendTime(false); });
   on('playbackDurationDidChange', () => { if (!prepared || music.nowPlayingItem) sendTime(true); });
   on('nowPlayingItemDidChange', () => {
+    if (mix.stage === 'handover' && !music.nowPlayingItem) return;
     if (prepared && !music.nowPlayingItem) return;  // MusicKit's stop() inside setQueue
     if (prepared && prepared.item.id !== music.nowPlayingItem.id) {
       // skipped away from the prepared item: don't resume it mid-song later
@@ -830,10 +1018,13 @@ function wire() {
     }
     prepared = null;
     // natural transition = the old item was fading out and nobody skipped
-    const natural = fade.outSpan !== null && !fade.holdOff && fade.secs > 0 && !!music.nowPlayingItem;
+    const mixed = mix.stage === 'handover' && !!music.nowPlayingItem;
+    if (mixed) { mix.stage = 'tail'; mix.failures = 0; }
+    else if (mix.stage === 'aligning' || mix.stage === 'ready') abortMix();
+    const natural = mixed || (fade.outSpan !== null && !fade.holdOff && fade.secs > 0 && !!music.nowPlayingItem);
     fade.holdOff = false; clearTimeout(fade.holdTimer);
     fade.outSpan = null; fade.inArmed = natural; fade.inStart = null;
-    applyGain(natural ? 0 : 1);
+    applyGain(mixed ? MIX_FLOOR : natural ? 0 : 1);
     scheduleFade();
     emitItem(); ev('queue', queueInfo());
   });
@@ -1054,14 +1245,15 @@ async function dispatch(req) {
       return {};
     }
     case 'play': await music.play(); return {};
-    case 'pause': await music.pause(); resetFade(); return {};
+    case 'pause': abortMix(); await music.pause(); resetFade(); return {};
     case 'toggle':
-      if (music.isPlaying) { await music.pause(); resetFade(); } else await music.play();
+      if (music.isPlaying) { abortMix(); await music.pause(); resetFade(); } else await music.play();
       return {};
     case 'next': holdFade(); await music.skipToNextItem(); return {};
     case 'previous': holdFade(); await music.skipToPreviousItem(); return {};
-    case 'stop': resetFade(); prepared = null; await music.stop(); return {};
+    case 'stop': abortMix(); resetFade(); prepared = null; await music.stop(); return {};
     case 'seek':
+      abortMix();
       resetFade();
       if (prepared && !music.nowPlayingItem) {  // paused, prepared queue: move the start time
         const t = Math.min(Math.max(0, num(req.position)), num(prepared.item.playbackDuration) / 1000 || Infinity);
@@ -1085,9 +1277,14 @@ async function dispatch(req) {
       const s = clampFade(req.seconds);
       if (s === null) throw new Error('seconds must be a number');
       fade.secs = s;
+      abortMix();
       if (s === 0) resetFade(); else scheduleFade();
       return {seconds: s};
     }
+    case 'setStopAfterCurrent':  // sleep timer "end of song": the next one must not start early
+      mix.stopAfterCurrent = !!req.on;
+      if (mix.stopAfterCurrent && mix.stage !== 'tail') abortMix();
+      return {};
     case 'playNext': await addToQueue('playNext', ids(req)); return {};
     case 'playLater': await addToQueue('playLater', ids(req)); return {};
     case 'changeToIndex':
@@ -1105,7 +1302,9 @@ async function dispatch(req) {
     case 'setRepeat': {
       const m = Number(req.mode);
       if (![0, 1, 2].includes(m)) throw new Error('mode must be 0, 1 or 2');
-      music.repeatMode = m; return {};
+      music.repeatMode = m;
+      if (m === 1 && mix.stage !== 'tail') abortMix();
+      return {};
     }
     case 'setShuffle': music.shuffleMode = req.on ? 1 : 0; return {};
     case 'removeFromQueue': removeFromQueue(req); ev('queue', queueInfo()); return {};
@@ -2762,6 +2961,7 @@ class MockPlayer:
         self.last_time_emit = 0.0
         # crossfade (same rules as the page JS): gain multiplies self.volume, never reported
         self.crossfade = CROSSFADE_DEFAULT
+        self.stop_after_current = False  # only the real engine mixes; kept for parity
         self.fade_gain = 1.0
         self.out_span = None   # fade-out running: seconds remaining when it started
         self.fade_in = False   # fade-in running (only after a natural advance)
@@ -3122,6 +3322,10 @@ class MockPlayer:
             raise ApiError('quality must be "high" or "standard"')
         self.quality = q
         return {"quality": q}
+
+    def cmd_setStopAfterCurrent(self, req):
+        self.stop_after_current = bool(req.get("on"))
+        return {}
 
     def cmd_setCrossfade(self, req):
         v = clamp_crossfade(req.get("seconds"))
