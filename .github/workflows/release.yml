@@ -1,4 +1,4 @@
-# Build the .deb and tarball (Ubuntu 26.04), the .rpm (Fedora) and the Arch package in clean
+# Build the .deb and tarball (Ubuntu 26.04), the .rpm (Fedora), the Arch package and the AppImage (Debian 13) in clean
 # containers and publish them to the GitHub release for the tag. The apt server (repo.aadityabhatia.com) is notified by a webhook on the
 # release and pulls the .deb, verifying it against SHA256SUMS. See deploy/apt/README.md.
 name: release
@@ -76,10 +76,38 @@ jobs:
           path: dist/*.pkg.tar.zst
           if-no-files-found: error
 
+  # Debian 13: the oldest glibc with a new enough libadwaita. Its rustc is too old for gtk4-rs.
+  appimage:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates curl gcc libc6-dev \
+              libgtk-4-dev libadwaita-1-dev blueprint-compiler libdbus-1-dev pkg-config binutils \
+              file gzip desktop-file-utils libglib2.0-bin libgdk-pixbuf2.0-bin \
+              python3 python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets \
+              python3-pyside6.qtwebchannel python3-pyside6.qtwebenginecore \
+              python3-pyside6.qtwebenginewidgets python3-cryptography qt6-wayland librsvg2-common \
+              adwaita-icon-theme hicolor-icon-theme gsettings-desktop-schemas \
+              dconf-gsettings-backend libnss3
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - run: scripts/build-appimage.sh
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+
   # One release with every file, created only once all builds passed: the apt server takes the
   # .deb as soon as the release is published and checks it against SHA256SUMS.
   publish:
-    needs: [build, rpm, arch]
+    needs: [build, rpm, arch, appimage]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

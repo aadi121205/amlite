@@ -117,6 +117,17 @@ sudo dnf install ./amlite-0.1.5-1.fc*.x86_64.rpm         # Fedora
 sudo pacman -U amlite-0.1.5-1-x86_64.pkg.tar.zst         # Arch
 ```
 
+### AppImage
+
+`amlite-<ver>-x86_64.AppImage` bundles GTK4, libadwaita, Python and QtWebEngine, so it
+needs no packages installed. It needs glibc >= 2.41 (Debian 13, Ubuntu 25.04, Fedora 42 or
+newer). It has only been tested on Ubuntu.
+
+```sh
+chmod +x amlite-0.1.5-x86_64.AppImage
+./amlite-0.1.5-x86_64.AppImage
+```
+
 ### Portable binary
 
 Each release also has `amlite-<ver>-x86_64-linux.tar.gz`, a prebuilt binary plus the
