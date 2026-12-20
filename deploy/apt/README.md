@@ -1,7 +1,7 @@
 # amlite apt repository (repo.aadityabhatia.com)
 
 ```
-git tag v0.1.5 && git push --tags
+git tag v0.1.6 && git push --tags
   └─ GitHub Actions (.github/workflows/release.yml): clean Ubuntu 26.04 build → release assets
        (.deb, tarball, SHA256SUMS)
        └─ GitHub "release" webhook ──HTTPS + HMAC──▶ nginx /apt-hook ─▶ 127.0.0.1:3040 (hook)

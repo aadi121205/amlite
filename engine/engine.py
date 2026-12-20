@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 
-ENGINE_VERSION = "0.1.5"
+ENGINE_VERSION = "0.1.6"
 MUSICKIT_URL = "https://js-cdn.music.apple.com/musickit/v3/musickit.js"
 DEFAULT_ORIGIN = "https://amlite.app/"
 
@@ -561,6 +561,33 @@ function withTimeout(p, ms, what) {
     new Promise((_, rej) => { t = setTimeout(() => rej(new Error(what + ' timed out after ' + (ms / 1000) + ' s')), ms); }),
   ]);
 }
+
+// ---- song downloads ---------------------------------------------------------
+// MusicKit fetches a song in byte ranges and never retries: one failed request raises
+// loadSegmentError, which destroys the player (and MusicKit drops the underlying cause).
+// Retry those requests here, and log why they failed.
+const RANGE_RETRY_MS = [500, 1500, 3000];
+const origFetch = window.fetch.bind(window);
+window.fetch = async function (input, init) {
+  const headers = init && init.headers;
+  if (!headers || typeof headers.get !== 'function' || !headers.get('Range')) return origFetch(input, init);
+  for (let n = 0; ; n++) {
+    let res = null, failure = null, why;
+    try {
+      // a retry goes past the HTTP cache: the cached entry may be what is broken
+      res = await origFetch(input, n ? Object.assign({}, init, {cache: 'reload'}) : init);
+      const body = await res.arrayBuffer();  // the connection can also drop halfway through
+      res = new Response(body, {status: res.status, statusText: res.statusText, headers: res.headers});
+      if (res.ok) return res;
+      why = 'HTTP ' + res.status;
+    } catch (e) { res = null; failure = e; why = errMsg(e); }
+    const retry = n < RANGE_RETRY_MS.length && !(res && res.status < 500 && res.status !== 408 && res.status !== 429);
+    log('song download failed (' + why + ', attempt ' + (n + 1) + (navigator.onLine ? '' : ', offline') + ')'
+        + (retry ? ', retrying' : ''));
+    if (!retry) { if (res) return res; throw failure; }
+    await new Promise((r) => setTimeout(r, RANGE_RETRY_MS[n]));
+  }
+};
 
 window.addEventListener('error', (e) => log('page error: ' + (e.message || e)));
 window.addEventListener('unhandledrejection', (e) => log('unhandled rejection: ' + errMsg(e.reason)));
@@ -1320,6 +1347,17 @@ async function dispatch(req) {
   }
 }
 
+// Before the engine exits: end playback, so MusicKit closes its stream (both decks)
+// instead of the page just disappearing under it.
+window.__amlite_shutdown = function () {
+  const stopped = () => post({internal: 'stopped'});
+  if (!music) { stopped(); return; }
+  abortMix();
+  prepared = null;
+  withTimeout(Promise.all([mix.ops, music.stop()]), 2000, 'stop on quit')
+    .catch((e) => log('stop on quit: ' + errMsg(e))).then(stopped);
+};
+
 window.__amlite_cmd = function (req) {
   const ms = req.cmd === 'authorize' ? 600000 : 60000;
   withTimeout(dispatch(req), ms, req.cmd)
@@ -1722,8 +1760,14 @@ def run_real(cfg, token, probe=False, source="config"):
     def do_quit(rid=None):
         if rid is not None:
             respond_ok(rid)
+        if S.quitting:  # "quit" is followed by stdin EOF: don't cut the stop short
+            return
         S.quitting = True
-        QTimer.singleShot(0, app.quit)
+        if S.js_ready and S.fatal is None:
+            page.runJavaScript("window.__amlite_shutdown()")
+            QTimer.singleShot(2500, app.quit)  # in case the page never answers
+        else:
+            QTimer.singleShot(0, app.quit)
 
     # -- popups (Apple ID login) ---------------------------------------
     def close_popups():
@@ -1811,6 +1855,8 @@ def run_real(cfg, token, probe=False, source="config"):
                     save_session({str(k): str(v) for k, v in items.items()})
                 except Exception as e:
                     elog("cannot save session:", e)
+            elif internal == "stopped":
+                QTimer.singleShot(200, app.quit)  # let the stop requests leave
             elif internal == "authDone":
                 QTimer.singleShot(300, close_popups)
             elif internal is None:

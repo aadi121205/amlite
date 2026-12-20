@@ -223,4 +223,7 @@
 - [x] Mix autoplay: one unresolvable song id no longer rejects the whole `playLater` batch
 - [x] 0.1.5: release also builds a Fedora .rpm and an Arch package (install-tested in clean
   containers; playback untested there)
+- [x] 0.1.6: failed song downloads are retried (MusicKit's `loadSegmentError`) and logged;
+  playback is stopped before the engine quits. Tested against a stub, not Apple's servers
+- [x] 0.1.6: release also builds an AppImage
 - [ ] Listen to mixing by ear, and on a Bluetooth output (timing measured on built-in speakers)

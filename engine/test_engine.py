@@ -11,6 +11,7 @@ invalid-token test needs network access to js-cdn.music.apple.com.
 """
 
 import base64
+import http.server
 import json
 import os
 import queue
@@ -1245,6 +1246,10 @@ STUB_MUSICKIT = r"""
     async changeToMediaAtIndex(i) { this._go(i); },
     async skipToPreviousItem() {},
     api: {music: async function (path, opts) {
+      if (path === '/stub/range') {
+        const r = await fetch(opts.url, {headers: new Headers({Range: 'bytes=0-3'})});
+        return {data: {status: r.status, body: await r.text()}};
+      }
       if (path === '/stub/volume') return {data: {element: audio.volume, music: inst.volume}};
       if (path === '/stub/echo') return {data: {params: opts, fetchOptions: arguments[2] || null}};
       if (path === '/stub/empty') return {request: {}, response: {status: 204}, data: undefined};
@@ -1846,6 +1851,59 @@ def test_token_signing():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_real_segment_retry():
+    """A dropped song download is retried and logged; "quit" stops playback first."""
+    hits = []
+
+    class Flaky(http.server.BaseHTTPRequestHandler):
+        def cors(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Range")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.cors()
+            self.end_headers()
+
+        def do_GET(self):
+            hits.append(self.headers.get("Range"))
+            if len(hits) <= 2:  # hang up without an answer
+                self.close_connection = True
+                return
+            self.send_response(206)
+            self.cors()
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            self.wfile.write(b"song")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Flaky)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tmp = tempfile.mkdtemp(prefix="amlite-test-", dir=SCRATCH)
+    try:
+        e = stub_engine(tmp)
+        try:
+            got = e.ok("api", path="/stub/range", params={"url": "http://127.0.0.1:%d/a" % srv.server_port},
+                       timeout=30)
+            check(got == {"status": 206, "body": "song"}, "retried download: %r" % got)
+            check(hits == ["bytes=0-3"] * 3, "attempts: %r" % hits)
+            e.wait_event("log", lambda x: x["message"].startswith("song download failed"))
+            e.ok("setQueue", kind="songs", ids=["1"])
+            e.wait_event("state", lambda x: x["state"] == "playing")
+            m = e.mark()
+            e.ok("quit")
+            e.wait_event("state", lambda x: x["state"] == "stopped", since=m)
+            check(e.p.wait(timeout=5) == 0, "engine exit status")
+        finally:
+            e.kill()
+    finally:
+        srv.shutdown()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 SCRATCH = os.environ.get("AMLITE_TEST_TMP") or None
 
 TESTS = [test_token_signing, test_web_token_extract, test_session_file, test_crossfade_config, test_mock_api,
@@ -1853,8 +1911,9 @@ TESTS = [test_token_signing, test_web_token_extract, test_session_file, test_cro
          test_mock_crossfade_unit, test_mock_crossfade, test_mock_browse_api, test_mock_queue_edit,
          test_mock_station_and_resume, test_mock_artist_api, test_mock_library_writes_ratings,
          test_mock_search_radio_foryou, test_mock_eof_exits,
-         test_real_no_token, test_real_crossfade_stub, test_real_mix_stub, test_real_unavailable_ids, test_real_queue_stub, test_real_musickit_internals,
-         test_real_invalid_token]
+         test_real_no_token, test_real_crossfade_stub, test_real_mix_stub, test_real_unavailable_ids, test_real_queue_stub,
+         test_real_musickit_internals,
+         test_real_invalid_token, test_real_segment_retry]
 
 
 def main():
