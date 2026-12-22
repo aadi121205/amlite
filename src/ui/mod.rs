@@ -17,7 +17,9 @@ use crate::engine::Engine;
 use crate::integrations::{Integrations, IntegMsg};
 
 mod artist;
+mod compact;
 mod controls;
+mod layout;
 mod library;
 mod nowplaying;
 mod pages;
@@ -61,6 +63,11 @@ pub struct Ui {
     lyrics_split: adw::OverlaySplitView,
     queue_toggle: gtk::ToggleButton,
     lyrics_toggle: gtk::ToggleButton,
+    seek_box: gtk::Box,
+    volume_box: gtk::Box,
+    compact_button: gtk::Button,
+    np_button: gtk::Button,
+    mini_button: gtk::Button,
     now_button: gtk::Button,
     browse_box: gtk::Box,
     browse_scroll: gtk::ScrolledWindow,
@@ -183,6 +190,14 @@ pub struct App {
     accent_css: gtk::CssProvider,
     /// Full-screen Now Playing view and mini player.
     nowplaying: RefCell<Option<Rc<nowplaying::NowPlaying>>>,
+    /// Small-window player, and what the layout depends on: the window's size and whether the
+    /// user chose to browse the library despite it being small.
+    compact: RefCell<Option<Rc<compact::Compact>>>,
+    size: Cell<(i32, i32)>,
+    browsing: Cell<bool>,
+    /// Panels closed for lack of room (lyrics, up next), and how many fitted last time.
+    parked: Cell<(bool, bool)>,
+    panel_room: Cell<i32>,
     pub(super) search_gen: Cell<u64>,
     /// Bumped whenever the list/grid page is reset, so late API answers for a page the user
     /// already left are dropped instead of being appended to the new one.
@@ -290,6 +305,11 @@ impl App {
             lyrics_split: o!("lyrics_split"),
             queue_toggle: o!("queue_toggle"),
             lyrics_toggle: o!("lyrics_toggle"),
+            seek_box: o!("seek_box"),
+            volume_box: o!("volume_box"),
+            compact_button: o!("compact_button"),
+            np_button: o!("np_button"),
+            mini_button: o!("mini_button"),
             now_button: o!("now_button"),
             browse_box: o!("browse_box"),
             browse_scroll: o!("browse_scroll"),
@@ -400,6 +420,11 @@ impl App {
             session_restored: Cell::new(false),
             accent_css: gtk::CssProvider::new(),
             nowplaying: RefCell::new(None),
+            compact: RefCell::new(None),
+            size: Cell::new((0, 0)),
+            browsing: Cell::new(false),
+            parked: Cell::new((false, false)),
+            panel_room: Cell::new(2),
             search_history: RefCell::new(if mock {
                 amlite::search_history::SearchHistory::default()
             } else {
@@ -416,6 +441,7 @@ impl App {
 
         this.connect_signals(app);
         *this.nowplaying.borrow_mut() = Some(nowplaying::NowPlaying::new(&this));
+        this.connect_layout();
         this.load_settings_into_form();
 
         // Event pump from engine.
@@ -865,7 +891,10 @@ impl App {
             }
             if changed || self.ui.stack.visible_child_name().as_deref() == Some("status") {
                 self.navigate("foryou");
+                // not the user's doing: a small window still starts as the player
+                self.browsing.set(false);
             }
+            self.relayout();
         } else {
             self.ui.sidebar_playlists.remove_all();
             self.ui.sidebar_playlists_header.set_visible(false);
@@ -954,7 +983,7 @@ impl App {
             "queue" => {
                 self.queue_pos.set(ev["position"].as_i64().unwrap_or(-1));
                 self.queue_len.set(ev["length"].as_i64().unwrap_or(0));
-                if self.ui.queue_split.shows_sidebar() {
+                if self.queue_visible() {
                     self.refresh_queue();
                 }
                 self.sync_mpris_queue();
@@ -1079,6 +1108,9 @@ impl App {
         if let Some(np) = self.np() {
             np.set_track(item.as_ref());
         }
+        if let Some(c) = self.compact.borrow().as_ref() {
+            c.set_track(item.as_ref());
+        }
 
         match &item {
             Some(t) => {
@@ -1118,7 +1150,7 @@ impl App {
                 self.update_accent(None);
             }
         }
-        if self.ui.queue_split.shows_sidebar() {
+        if self.queue_visible() {
             self.refresh_queue();
         }
     }
@@ -1166,6 +1198,12 @@ impl App {
         self.lyric_labels.borrow_mut().clear();
         self.cur_line.set(None);
         let lyr = self.lyrics.borrow();
+        self.set_compact_lyric(match lyr.as_ref() {
+            Some(l) if l.synced => "♪",
+            Some(_) => "Lyrics aren't synced",
+            None if self.current.borrow().is_some() => "No lyrics for this song",
+            None => "",
+        });
         let Some(l) = lyr.as_ref() else {
             let lbl = gtk::Label::new(Some(if self.current.borrow().is_some() {
                 "No lyrics for this song"
@@ -1210,6 +1248,7 @@ impl App {
             old.remove_css_class("current");
         }
         self.cur_line.set(idx);
+        self.set_compact_lyric(idx.map(|i| l.lines[i].text.trim()).filter(|s| !s.is_empty()).unwrap_or("♪"));
         if let Some(lbl) = idx.and_then(|i| labels.get(i)) {
             lbl.add_css_class("current");
             if self.ui.lyrics_split.shows_sidebar()
@@ -1218,6 +1257,160 @@ impl App {
                     let target = p.y() as f64 - adj.page_size() * 0.35;
                     adj.set_value(target.clamp(0.0, (adj.upper() - adj.page_size()).max(0.0)));
                 }
+        }
+    }
+
+    // ───────────────────────────── layout ─────────────────────────────
+
+    fn connect_layout(self: &Rc<Self>) {
+        let ui = &self.ui;
+        let compact = Rc::new(compact::Compact::new(self));
+        if let Some(np) = self.np() {
+            np.add_base(&compact.view, "compact");
+        }
+        *self.compact.borrow_mut() = Some(compact);
+
+        // An empty widget under everything reports the window's real size, whatever the views
+        // above it would like to be.
+        let probe = gtk::DrawingArea::new();
+        let t = self.clone();
+        probe.connect_resize(move |_, w, h| {
+            t.size.set((w, h));
+            let t = t.clone();
+            // not while GTK is still allocating
+            glib::idle_add_local_once(move || t.relayout());
+        });
+        let root = gtk::Overlay::builder().child(&probe).build();
+        ui.window.set_content(None::<&gtk::Widget>);
+        root.add_overlay(&ui.toasts);
+        ui.window.set_content(Some(&root));
+
+        for (toggle, other) in [(&ui.lyrics_toggle, &ui.queue_toggle), (&ui.queue_toggle, &ui.lyrics_toggle)] {
+            let (t, other) = (self.clone(), other.clone());
+            toggle.connect_toggled(move |b| {
+                let (w, h) = t.size.get();
+                if b.is_active() && layout::layout(w, h, 0).one_panel {
+                    other.set_active(false);
+                }
+                t.relayout();
+            });
+        }
+        // Sign-in and engine errors live in the browser view.
+        let t = self.clone();
+        ui.stack.connect_visible_child_notify(move |_| t.relayout());
+
+        for (name, browsing) in [("library", true), ("player", false)] {
+            let action = gio::SimpleAction::new(name, None);
+            let t = self.clone();
+            action.connect_activate(move |_, _| {
+                t.browsing.set(browsing);
+                if browsing {
+                    t.ui.split.set_show_content(false);
+                }
+                t.relayout();
+            });
+            ui.window.add_action(&action);
+        }
+    }
+
+    fn browse(self: &Rc<Self>) {
+        let (w, h) = self.size.get();
+        if w > 0 && layout::layout(w, h, 0).small && !self.browsing.replace(true) {
+            self.relayout();
+        }
+    }
+
+    fn relayout(self: &Rc<Self>) {
+        let (w, h) = self.size.get();
+        let ui = &self.ui;
+        if w == 0 {
+            return;
+        }
+        self.fit_panels(layout::layout(w, h, 0).room());
+        let open = self.open_panels();
+        let l = layout::layout(w, h, open);
+        if !l.small {
+            self.browsing.set(false);
+        }
+
+        if l.nav_collapsed && !ui.split.is_collapsed() {
+            ui.split.set_show_content(true);
+        }
+        ui.split.set_collapsed(l.nav_collapsed);
+        for (split, wide) in [(&ui.lyrics_split, 440.0), (&ui.queue_split, 380.0)] {
+            split.set_collapsed(l.panels_overlay);
+            split.set_max_sidebar_width(if open == 2 { 320.0 } else { wide });
+        }
+
+        // Play bar: drop the least needed controls first.
+        ui.autoplay_dropdown.set_visible(w >= 1100);
+        ui.volume_box.set_visible(w >= 980);
+        ui.np_button.set_visible(w >= 760);
+        ui.mini_button.set_visible(w >= 760);
+        ui.now_button.set_width_request(if w >= 760 { 180 } else { -1 });
+        ui.now_title.set_max_width_chars(if w >= 900 { 28 } else { 16 });
+        ui.now_artist.set_max_width_chars(if w >= 900 { 32 } else { 18 });
+        ui.lyrics_toggle.set_visible(!l.small);
+        ui.queue_toggle.set_visible(!l.small);
+        ui.shuffle_button.set_visible(w >= 520);
+        ui.repeat_button.set_visible(w >= 520);
+        ui.seek_box.set_visible(w >= 520);
+        if let Some(text) = ui.now_title.parent() {
+            text.set_visible(w >= 520);
+        }
+        ui.compact_button.set_visible(l.small);
+
+        let compact = self.compact.borrow().clone();
+        let Some(c) = compact else { return };
+        c.set_height(h);
+        let player = l.small
+            && !self.browsing.get()
+            && self.authorized.get()
+            && ui.stack.visible_child_name().as_deref() != Some("status");
+        if let Some(np) = self.np() {
+            let was = c.view.is_child_visible();
+            np.set_base(if player { "compact" } else { "main" });
+            if player && !was {
+                self.refresh_queue();
+            }
+        }
+    }
+
+    fn open_panels(&self) -> i32 {
+        i32::from(self.ui.lyrics_toggle.is_active()) + i32::from(self.ui.queue_toggle.is_active())
+    }
+
+    /// Close panels that no longer fit, and reopen them once the window has grown again.
+    fn fit_panels(&self, room: i32) {
+        let grew = room > self.panel_room.replace(room);
+        let (lyrics, queue) = (&self.ui.lyrics_toggle, &self.ui.queue_toggle);
+        // `parked` is updated first: toggling re-enters the layout.
+        for (toggle, is_queue) in [(queue, true), (lyrics, false)] {
+            if self.open_panels() > room && toggle.is_active() {
+                let (l, q) = self.parked.get();
+                self.parked.set((l || !is_queue, q || is_queue));
+                toggle.set_active(false);
+            }
+        }
+        if !grew {
+            return;
+        }
+        for (toggle, is_queue) in [(lyrics, false), (queue, true)] {
+            let (l, q) = self.parked.get();
+            if self.open_panels() < room && if is_queue { q } else { l } {
+                self.parked.set((l && is_queue, q && !is_queue));
+                toggle.set_active(true);
+            }
+        }
+    }
+
+    fn queue_visible(&self) -> bool {
+        self.ui.queue_split.shows_sidebar() || self.compact.borrow().as_ref().is_some_and(|c| c.view.is_child_visible())
+    }
+
+    fn set_compact_lyric(&self, text: &str) {
+        if let Some(c) = self.compact.borrow().as_ref() {
+            c.lyric.set_label(text);
         }
     }
 
@@ -1230,6 +1423,8 @@ impl App {
             "lyrics" => return self.ui.lyrics_toggle.set_active(true),
             _ => {}
         }
+        // Going to a page from the small player means leaving it.
+        self.browse();
         self.ui.sidebar_playlists.unselect_all();
         self.nav_back.borrow_mut().clear();
         self.ui.back_button.set_visible(false);
@@ -2074,26 +2269,35 @@ impl App {
                 Ok(v) => v,
                 Err(e) => return this.toast(&format!("Couldn't read the queue: {e}")),
             };
-            this.ui.queue_list.remove_all();
             let pos = v["position"].as_i64().unwrap_or(-1);
             let items = v["items"].as_array().cloned().unwrap_or_default();
             this.ui.queue_clear.set_sensitive((items.len() as i64) > pos + 1);
-            for (i, it) in items.iter().enumerate() {
-                let t = TrackInfo::from_item(it);
-                let e = this.engine.clone();
-                let row = this.track_row(&t, move || e.send(json!({"cmd": "changeToIndex", "index": i})));
-                let i = i as i64;
-                if i == pos {
-                    row.add_css_class("accent");
-                    row.set_subtitle(&format!("▶ Now playing · {}", glib::markup_escape_text(&t.artist)));
-                } else if i < pos {
-                    row.set_opacity(0.5);
-                } else {
-                    this.make_queue_row_editable(&row, i);
-                }
-                this.ui.queue_list.append(&row);
+            this.fill_queue(&this.ui.queue_list, &items, pos, 0);
+            let compact = this.compact.borrow().clone();
+            if let Some(c) = compact {
+                // the small player's title already is the current song
+                this.fill_queue(&c.queue_list, &items, pos, (pos + 1).max(0) as usize);
             }
         });
+    }
+
+    fn fill_queue(self: &Rc<Self>, list: &gtk::ListBox, items: &[Value], pos: i64, from: usize) {
+        list.remove_all();
+        for (i, it) in items.iter().enumerate().skip(from) {
+            let t = TrackInfo::from_item(it);
+            let e = self.engine.clone();
+            let row = self.track_row(&t, move || e.send(json!({"cmd": "changeToIndex", "index": i})));
+            let i = i as i64;
+            if i == pos {
+                row.add_css_class("accent");
+                row.set_subtitle(&format!("▶ Now playing · {}", glib::markup_escape_text(&t.artist)));
+            } else if i < pos {
+                row.set_opacity(0.5);
+            } else {
+                self.make_queue_row_editable(&row, i);
+            }
+            list.append(&row);
+        }
     }
 
     /// Upcoming queue rows: a remove button, and a drag handle to reorder (drop onto another

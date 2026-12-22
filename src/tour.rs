@@ -76,6 +76,38 @@ pub fn run(app: Rc<App>, dir: PathBuf) {
         app.navigate("queue");
         wait(1500).await;
         shot(&app, &dir, "10-mix-queue");
+        // Resizing: both panels wanted, from a wide window down to the smallest and back.
+        app.navigate("albums");
+        app.play_list_ctx(0, false);
+        app.navigate("songs");
+        wait(2000).await;
+        app.play_list_ctx(0, false);
+        for (w, h) in [(1500, 860), (1100, 740), (900, 640), (680, 600), (420, 800), (380, 400), (1500, 860)] {
+            app.ui.window.set_default_size(w, h);
+            app.navigate("queue");
+            app.navigate("lyrics");
+            wait(1500).await;
+            // the small player takes over again after the panel requests above
+            let _ = gtk::prelude::WidgetExt::activate_action(&app.ui.window, "win.player", None);
+            wait(1500).await;
+            shot(&app, &dir, &format!("11-size-{w}x{h}"));
+        }
+        let _ = gtk::prelude::WidgetExt::activate_action(&app.ui.window, "win.library", None);
+        app.ui.window.set_default_size(420, 700);
+        wait(800).await;
+        app.navigate("albums");
+        wait(2000).await;
+        shot(&app, &dir, "12-small-library");
+        app.navigate("search");
+        app.ui_search("midnight");
+        wait(2000).await;
+        shot(&app, &dir, "13-small-search");
+        app.navigate("settings");
+        wait(800).await;
+        shot(&app, &dir, "14-small-settings");
+        app.ui.window.set_default_size(1500, 860);
+        wait(2000).await;
+        shot(&app, &dir, "15-grown-back");
         if let Some(a) = app.ui.window.application() {
             a.quit();
         }

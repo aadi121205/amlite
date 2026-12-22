@@ -106,6 +106,8 @@ pub struct NowPlaying {
     me: Weak<NowPlaying>,
     app: Weak<App>,
     stack: gtk::Stack,
+    /// The stack child under this view: the browser ("main") or the small player.
+    base: Cell<&'static str>,
     view: adw::BreakpointBin,
     bg: gtk::Picture,
     body: gtk::Box,
@@ -328,16 +330,16 @@ impl NowPlaying {
         view.set_size_request(360, 400);
         view.set_child(Some(&overlay));
 
-        // wrap the window content
-        let stack = gtk::Stack::new();
-        stack.set_transition_duration(380);
-        if let Some(main) = window.content() {
-            window.set_content(None::<&gtk::Widget>);
+        // Wrap the window content, inside the toast overlay so every view shows toasts. Not
+        // homogeneous: a hidden view's minimum size must not stretch the one on screen.
+        let stack = gtk::Stack::builder().hhomogeneous(false).vhomogeneous(false).transition_duration(380).build();
+        if let Some(main) = app.ui.toasts.child() {
+            app.ui.toasts.set_child(None::<&gtk::Widget>);
             stack.add_named(&main, Some("main"));
         }
         stack.add_named(&view, Some("nowplaying"));
         stack.set_visible_child_name("main");
-        window.set_content(Some(&stack));
+        app.ui.toasts.set_child(Some(&stack));
 
         let scroll_anim = adw::TimedAnimation::new(
             &lyrics_scroll,
@@ -415,6 +417,7 @@ impl NowPlaying {
             me: me.clone(),
             app: Rc::downgrade(app),
             stack,
+            base: Cell::new("main"),
             view,
             bg,
             body,
@@ -600,7 +603,20 @@ impl NowPlaying {
         }
         self.stop_tick();
         self.stack.set_transition_type(gtk::StackTransitionType::UnderDown);
-        self.stack.set_visible_child_name("main");
+        self.stack.set_visible_child_name(self.base.get());
+    }
+
+    /// Add the small player as a view that can sit under Now Playing.
+    pub fn add_base(&self, child: &impl IsA<gtk::Widget>, name: &str) {
+        self.stack.add_named(child, Some(name));
+    }
+
+    pub fn set_base(&self, name: &'static str) {
+        self.base.set(name);
+        if !self.is_fullscreen_open() {
+            self.stack.set_transition_type(gtk::StackTransitionType::None);
+            self.stack.set_visible_child_name(name);
+        }
     }
 
     pub fn toggle_fullscreen(&self) {

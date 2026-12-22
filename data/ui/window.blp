@@ -4,21 +4,9 @@ using Adw 1;
 Adw.ApplicationWindow window {
   default-width: 1150;
   default-height: 740;
-  width-request: 360;
+  width-request: 380;
   height-request: 400;
   title: "amlite";
-
-  Adw.Breakpoint {
-    condition ("max-width: 700sp")
-
-    setters {
-      split.collapsed: true;
-      queue_split.collapsed: true;
-      lyrics_split.collapsed: true;
-      volume_scale.visible: false;
-      autoplay_dropdown.visible: false;
-    }
-  }
 
   content: Adw.ToastOverlay toasts {
     Adw.ToolbarView {
@@ -26,111 +14,119 @@ Adw.ApplicationWindow window {
 
       content: Adw.OverlaySplitView queue_split {
         sidebar-position: end;
+        pin-sidebar: true;
         show-sidebar: bind queue_toggle.active bidirectional;
         min-sidebar-width: 300;
         max-sidebar-width: 380;
         sidebar-width-fraction: 0.3;
 
-        sidebar: Adw.ToolbarView {
-          styles [
-            "side-panel",
-          ]
+        // may be squeezed for a moment while it slides or the window shrinks: clip then
+        sidebar: ScrolledWindow {
+          hscrollbar-policy: external;
+          vscrollbar-policy: never;
 
-          [top]
-          Adw.HeaderBar {
-            show-start-title-buttons: false;
-            show-end-title-buttons: false;
+          child: Adw.ToolbarView {
+            styles [
+              "side-panel",
+            ]
 
-            title-widget: Label {
-              label: "Up Next";
+            [top]
+            Adw.HeaderBar {
+              title-widget: Label {
+                label: "Up Next";
 
-              styles [
-                "heading",
-              ]
+                styles [
+                  "heading",
+                ]
+              };
+
+              [end]
+              Button queue_clear {
+                label: "Clear";
+                tooltip-text: "Remove every upcoming song";
+
+                styles [
+                  "flat",
+                ]
+              }
+            }
+
+            content: ScrolledWindow queue_scroll {
+              hscrollbar-policy: never;
+
+              Box {
+                orientation: vertical;
+                spacing: 8;
+                margin-start: 8;
+                margin-end: 8;
+                margin-top: 4;
+                margin-bottom: 12;
+
+                Label queue_mode_label {
+                  xalign: 0;
+                  wrap: true;
+                  margin-start: 4;
+
+                  styles [
+                    "dim-label",
+                    "caption",
+                  ]
+                }
+
+                ListBox queue_list {
+                  selection-mode: none;
+
+                  styles [
+                    "boxed-list",
+                    "compact-list",
+                  ]
+                }
+              }
             };
-
-            [end]
-            Button queue_clear {
-              label: "Clear";
-              tooltip-text: "Remove every upcoming song";
-
-              styles [
-                "flat",
-              ]
-            }
-          }
-
-          content: ScrolledWindow queue_scroll {
-            hscrollbar-policy: never;
-
-            Box {
-              orientation: vertical;
-              spacing: 8;
-              margin-start: 8;
-              margin-end: 8;
-              margin-top: 4;
-              margin-bottom: 12;
-
-              Label queue_mode_label {
-                xalign: 0;
-                wrap: true;
-                margin-start: 4;
-
-                styles [
-                  "dim-label",
-                  "caption",
-                ]
-              }
-
-              ListBox queue_list {
-                selection-mode: none;
-
-                styles [
-                  "boxed-list",
-                  "compact-list",
-                ]
-              }
-            }
           };
         };
 
         content: Adw.OverlaySplitView lyrics_split {
         sidebar-position: end;
+        pin-sidebar: true;
         show-sidebar: bind lyrics_toggle.active bidirectional;
         min-sidebar-width: 300;
         max-sidebar-width: 440;
         sidebar-width-fraction: 0.34;
 
-        sidebar: Adw.ToolbarView {
-          styles [
-            "side-panel",
-          ]
+        // may be squeezed for a moment while it slides or the window shrinks: clip then
+        sidebar: ScrolledWindow {
+          hscrollbar-policy: external;
+          vscrollbar-policy: never;
 
-          [top]
-          Adw.HeaderBar {
-            show-start-title-buttons: false;
-            show-end-title-buttons: false;
+          child: Adw.ToolbarView {
+            styles [
+              "side-panel",
+            ]
 
-            title-widget: Label {
-              label: "Lyrics";
+            [top]
+            Adw.HeaderBar {
+              title-widget: Label {
+                label: "Lyrics";
 
-              styles [
-                "heading",
-              ]
-            };
-          }
-
-          content: ScrolledWindow lyrics_scroll {
-            hscrollbar-policy: never;
-
-            Box lyrics_box {
-              orientation: vertical;
-              spacing: 12;
-              margin-start: 18;
-              margin-end: 18;
-              margin-top: 24;
-              margin-bottom: 200;
+                styles [
+                  "heading",
+                ]
+              };
             }
+
+            content: ScrolledWindow lyrics_scroll {
+              hscrollbar-policy: never;
+
+              Box lyrics_box {
+                orientation: vertical;
+                spacing: 12;
+                margin-start: 18;
+                margin-end: 18;
+                margin-top: 24;
+                margin-bottom: 200;
+              }
+            };
           };
         };
 
@@ -861,7 +857,7 @@ Adw.ApplicationWindow window {
             }
           }
 
-          Box {
+          Box seek_box {
             spacing: 6;
 
             Label pos_label {
@@ -875,7 +871,7 @@ Adw.ApplicationWindow window {
 
             Scale seek_scale {
               hexpand: true;
-              width-request: 200;
+              width-request: 80;
 
               adjustment: Adjustment seek_adj {
                 lower: 0;
@@ -900,7 +896,18 @@ Adw.ApplicationWindow window {
           hexpand: true;
           halign: end;
 
-          Button {
+          Button compact_button {
+            icon-name: "go-up-symbolic";
+            tooltip-text: "Player";
+            action-name: "win.player";
+            visible: false;
+
+            styles [
+              "flat",
+            ]
+          }
+
+          Button np_button {
             icon-name: "view-fullscreen-symbolic";
             tooltip-text: "Now Playing (F11)";
             action-name: "win.now-playing";
@@ -910,7 +917,7 @@ Adw.ApplicationWindow window {
             ]
           }
 
-          Button {
+          Button mini_button {
             icon-name: "window-new-symbolic";
             tooltip-text: "Mini player (Ctrl+Shift+M)";
             action-name: "win.mini-player";
@@ -954,19 +961,23 @@ Adw.ApplicationWindow window {
             };
           }
 
-          Image {
-            icon-name: "audio-volume-high-symbolic";
-          }
+          Box volume_box {
+            spacing: 4;
 
-          Scale volume_scale {
-            width-request: 90;
+            Image {
+              icon-name: "audio-volume-high-symbolic";
+            }
 
-            adjustment: Adjustment volume_adj {
-              lower: 0;
-              upper: 1;
-              value: 1;
-              step-increment: 0.05;
-            };
+            Scale volume_scale {
+              width-request: 90;
+
+              adjustment: Adjustment volume_adj {
+                lower: 0;
+                upper: 1;
+                value: 1;
+                step-increment: 0.05;
+              };
+            }
           }
         }
       }
