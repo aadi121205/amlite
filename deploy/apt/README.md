@@ -10,6 +10,8 @@ git tag v0.1.6 && git push --tags
 ```
 
 A systemd timer runs the same `update` every 10 minutes as a safety net (missed webhook).
+The same `update` also publishes `typhon-gcs` from aadi121205/Typhon, pre-releases included. That repository has no
+webhook, so a new Typhon release appears within about 10 minutes. The list of packages is at the top of `update`.
 A manual build + `gh release upload` (what `scripts/*.sh` do) works too: the server doesn't care who built it.
 
 ## Encryption and trust

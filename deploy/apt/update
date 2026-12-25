@@ -1,33 +1,56 @@
 #!/usr/bin/env bash
-# Pull the latest amlite GitHub release into the signed apt repository.
+# Pull the latest GitHub release of each package below into the signed apt repository.
 # Runs as the unprivileged `amlite-repo` user (systemd unit amlite-repo-update, or the webhook).
 # Idempotent: does nothing when the release's .deb is already published.
+# A package that fails does not hold up the others; the exit status is then 1.
 set -euo pipefail
 umask 022
-GH_REPO=${AMLITE_GH_REPO:-aadi121205/amlite}
+# package  GitHub repository  which release: "latest" skips pre-releases, "newest" takes them too
+PACKAGES=(
+  "amlite      ${AMLITE_GH_REPO:-aadi121205/amlite}  latest"
+  "typhon-gcs  aadi121205/Typhon  newest"
+)
 BASE=/var/lib/amlite-repo
 export GNUPGHOME=$BASE/gnupg
 : "${CREDENTIALS_DIRECTORY:?run under systemd (needs the gpg-pass credential)}"
 
-exec 9>"$BASE/lock"
-flock -w 600 9
+if [ $# -eq 0 ]; then
+  exec 9>"$BASE/lock"
+  flock -w 600 9
+  rc=0
+  for p in "${PACKAGES[@]}"; do read -r a b c <<<"$p"; "$0" "$a" "$b" "$c" || { echo "$a: update failed" >&2; rc=1; }; done
+  exit $rc
+fi
+PKG=$1 GH_REPO=$2 WHICH=$3
+last=$BASE/last.$PKG.sha256; [ "$PKG" = amlite ] && last=$BASE/last.sha256
+
 tmp=$(mktemp -d "$BASE/tmp.XXXXXX")
 cleanup() { rm -rf "$tmp"; gpgconf --kill gpg-agent 2>/dev/null || true; }
 trap cleanup EXIT
 
 fetch() { curl -fsS --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 180 --retry 3 "$@"; }
 
-rel=$(fetch -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GH_REPO/releases/latest")
+api="https://api.github.com/repos/$GH_REPO/releases"
+if [ "$WHICH" = newest ]; then
+  rel=$(fetch -H 'Accept: application/vnd.github+json' "$api?per_page=10" | jq '[.[] | select(.draft | not)] | max_by(.published_at) // {}')
+else
+  rel=$(fetch -H 'Accept: application/vnd.github+json' "$api/latest")
+fi
 tag=$(jq -r '.tag_name' <<<"$rel")
-deb_url=$(jq -r '[.assets[] | select(.name | test("^amlite_[0-9][A-Za-z0-9.+~-]*_amd64\\.deb$"))][0].browser_download_url // empty' <<<"$rel")
-sums_url=$(jq -r '[.assets[] | select(.name == "SHA256SUMS")][0].browser_download_url // empty' <<<"$rel")
-if [ -z "$deb_url" ]; then echo "release $tag has no amd64 .deb yet"; exit 0; fi
+asset=$(jq -c --arg p "$PKG" '[.assets[]? | select(.name | test("^" + $p + "_[0-9][A-Za-z0-9.+~-]*_amd64\\.deb$"))][0] // {}' <<<"$rel")
+deb_url=$(jq -r '.browser_download_url // empty' <<<"$asset")
+sums_url=$(jq -r '[.assets[]? | select(.name == "SHA256SUMS")][0].browser_download_url // empty' <<<"$rel")
+if [ -z "$deb_url" ]; then echo "$PKG: release $tag has no amd64 .deb yet"; exit 0; fi
+# GitHub reports each file's checksum, which saves downloading a file that is already published.
+if [ "$(jq -r '.digest // empty' <<<"$asset")" = "sha256:$(cat "$last" 2>/dev/null || true)" ]; then
+  echo "$PKG: up to date ($tag)"; exit 0
+fi
 
 name=$(basename "$deb_url")
 fetch --max-filesize 209715200 -o "$tmp/$name" -L "$deb_url"
 sha=$(sha256sum "$tmp/$name" | cut -d' ' -f1)
-if [ "$sha" = "$(cat "$BASE/last.sha256" 2>/dev/null || true)" ]; then
-  echo "up to date ($tag)"; exit 0
+if [ "$sha" = "$(cat "$last" 2>/dev/null || true)" ]; then
+  echo "$PKG: up to date ($tag)"; exit 0
 fi
 
 if [ -n "$sums_url" ]; then
@@ -40,11 +63,11 @@ else
 fi
 
 pkg=$(dpkg-deb -f "$tmp/$name" Package); ver=$(dpkg-deb -f "$tmp/$name" Version); arch=$(dpkg-deb -f "$tmp/$name" Architecture)
-[ "$pkg" = amlite ] && [ "$arch" = amd64 ] || { echo "unexpected package $pkg/$arch" >&2; exit 1; }
+[ "$pkg" = "$PKG" ] && [ "$arch" = amd64 ] || { echo "unexpected package $pkg/$arch" >&2; exit 1; }
 
 if ! reprepro -b "$BASE" --silent includedeb stable "$tmp/$name" 2>"$tmp/err"; then
   # Same version re-uploaded with different content: replace it.
-  reprepro -b "$BASE" --silent remove stable amlite
+  reprepro -b "$BASE" --silent remove stable "$PKG"
   reprepro -b "$BASE" --silent includedeb stable "$tmp/$name"
 fi
 
@@ -57,5 +80,5 @@ sign=(gpg --batch --yes --pinentry-mode loopback --passphrase-file "$CREDENTIALS
 mv -f "$dist/InRelease.new" "$dist/InRelease"
 mv -f "$dist/Release.gpg.new" "$dist/Release.gpg"
 
-echo "$sha" > "$BASE/last.sha256"
-echo "published amlite $ver ($tag)"
+echo "$sha" > "$last"
+echo "published $PKG $ver ($tag)"
